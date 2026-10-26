@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"time"
 
@@ -36,7 +37,8 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now().UTC(),
 	}
 	if err := s.store.Save(r.Context(), rn); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		log.Printf("save response: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
@@ -51,7 +53,8 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		log.Printf("GetByID response: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
