@@ -43,11 +43,11 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rn, err := s.store.GetByID(r.Context(), id)
-
 	if errors.Is(err, run.ErrNotFound) {
 		w.WriteHeader(http.StatusNotFound)
 		return
-	} else if err != nil {
+	}
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		log.Printf("GetByID response: %v", err)
 		return
