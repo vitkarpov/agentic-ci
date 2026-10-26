@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"time"
 
@@ -21,42 +20,42 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	var req createRunRequest
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MB
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	if req.Repo == "" || req.Commit == "" {
-		http.Error(w, "missing repo or commit", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "missing repo or commit")
 		return
 	}
-	rn := run.Run{ID: newID(), Repo: req.Repo, Commit: req.Commit, Status: run.StatusQueued, CreatedAt: time.Now().UTC()}
+
+	rn := run.Run{
+		ID:        newID(),
+		Repo:      req.Repo,
+		Commit:    req.Commit,
+		Status:    run.StatusQueued,
+		CreatedAt: time.Now().UTC(),
+	}
 	if err := s.store.Save(r.Context(), rn); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	if err := json.NewEncoder(w).Encode(rn); err != nil {
-		log.Printf("createRun response: %v", err)
-	}
+
+	writeJSON(w, http.StatusCreated, rn)
 }
 
 func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rn, err := s.store.GetByID(r.Context(), id)
 	if errors.Is(err, run.ErrNotFound) {
-		w.WriteHeader(http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "run not found")
 		return
 	}
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		log.Printf("GetByID response: %v", err)
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(rn); err != nil {
-		log.Printf("getRun response: %v", err)
-	}
+	writeJSON(w, http.StatusOK, rn)
 }
 
 func newID() string {

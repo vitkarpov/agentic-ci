@@ -1,7 +1,6 @@
 package api
 
 import (
-	"fmt"
 	"net/http"
 
 	"github.com/vitkarpov/agentic-ci/internal/run"
@@ -24,6 +23,5 @@ func (s *Server) Routes() http.Handler {
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprint(w, `{"status": "ok"}`)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
