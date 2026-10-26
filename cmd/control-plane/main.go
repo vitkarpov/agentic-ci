@@ -22,5 +22,4 @@ func main() {
 func healthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Content-Type", "application/json")
 	fmt.Fprint(w, "{\"status\", \"ok\"}")
-	w.WriteHeader(http.StatusOK)
 }

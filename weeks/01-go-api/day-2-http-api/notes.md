@@ -82,6 +82,27 @@ defer s.mu.Unlock() // должно быть RUnlock
 
 `go build` и `go vet` прошли. Но первый же `GET /runs/{id}` уронил бы весь сервер с `fatal error: sync: Unlock of unlocked RWMutex`: это не паника, через `recover` её не поймать. **Решение:** парами `Lock`/`Unlock` и `RLock`/`RUnlock`. Такие ошибки ловят тесты (день 3) и `go test -race`.
 
+## `http: superfluous response.WriteHeader call`
+
+После запроса к `/healthz` в логе сервера:
+
+```
+http: superfluous response.WriteHeader call from main.healthz (main.go:25)
+```
+
+**Почему.** `WriteHeader` вызывался после того, как уже было записано тело:
+
+```go
+fmt.Fprint(w, "...")         // тело
+w.WriteHeader(http.StatusOK) // поздно
+```
+
+HTTP сначала отправляет строку статуса, поэтому первая запись в тело заставляет `net/http` сразу отправить `200` и заголовки. Поздний `WriteHeader` ничего не делает, и сервер пишет в лог предупреждение. Здесь это незаметно, потому что нужен был `200`, а это значение по умолчанию. С `w.WriteHeader(http.StatusNotFound)` клиент всё равно получил бы `200`, и в обработчике ошибок статус молча оказался бы неверным.
+
+**Порядок:** заголовки (`w.Header().Set(...)`) → `w.WriteHeader(status)` → тело. Если статус `200`, `WriteHeader` можно не вызывать.
+
+**Решение.** Убрали `WriteHeader` из `healthz`.
+
 ## Открытый вопрос
 
 Кто генерирует `ID` и `CreatedAt`: обработчик или хранилище? Решим на шаге с `POST /runs`.
