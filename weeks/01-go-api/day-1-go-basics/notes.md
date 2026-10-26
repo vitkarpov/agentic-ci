@@ -99,3 +99,52 @@ go run ./cmd/control-plane     # без бинаря, во временный ф
 ```
 
 `./` обязателен: без пути shell ищет команду только в каталогах из `$PATH`, а папки проекта там нет.
+
+## Tour of Go: Exercise: Errors
+
+[Задание](https://go.dev/tour/methods/20): `Sqrt` должна возвращать ненулевую ошибку типа `ErrNegativeSqrt` для отрицательного числа.
+
+Первая версия не собиралась:
+
+```
+./prog.go:9:9: undefined: ErrNegaviteSqrt
+./prog.go:15:10: cannot use nil as float64 value in return statement
+./prog.go:15:15: cannot use x (variable of type float64) as ErrNegativeSqrt value in return statement
+./prog.go:17:12: cannot use nil as ErrNegativeSqrt value in return statement
+```
+
+**Что было не так.**
+
+- Опечатка в имени типа у метода: `ErrNegaviteSqrt`.
+- Второе возвращаемое значение было объявлено как `ErrNegativeSqrt`. Это `float64`, а не интерфейс, поэтому `nil` ему присвоить нельзя. Объявлять нужно интерфейс `error`, у него нулевое значение `nil`.
+- Значения в `return` перепутаны местами. Порядок `(значение, ошибка)`, то есть `return 0, ErrNegativeSqrt(x)`.
+- `%d` предназначен для целых чисел. Для `float64` он печатает `%!d(float64=-2)`, поэтому используем `fmt.Sprint` или `%v`.
+- Вместо вычисления корня стоял `return 0, nil`. Нужен цикл методом Ньютона из прошлого упражнения.
+
+**Решение.**
+
+```go
+type ErrNegativeSqrt float64
+
+func (e ErrNegativeSqrt) Error() string {
+	return fmt.Sprint("cannot Sqrt negative number: ", float64(e))
+}
+
+func Sqrt(x float64) (float64, error) {
+	if x < 0 {
+		return 0, ErrNegativeSqrt(x)
+	}
+	z := 1.0
+	for i := 0; i < 10; i++ {
+		z -= (z*z - x) / (2 * z)
+	}
+	return z, nil
+}
+```
+
+```
+1.4142135623730951 <nil>
+0 cannot Sqrt negative number: -2
+```
+
+**Почему `fmt.Sprint(e)` внутри `Error()` зацикливается.** `fmt` проверяет, реализует ли значение интерфейс `error`, и если да, берёт текст из `e.Error()`. Получается цепочка `Error()` → `fmt.Sprint(e)` → `e.Error()` → … до переполнения стека. После `float64(e)` в `fmt` попадает обычное число без метода `Error()`, и рекурсии нет.
