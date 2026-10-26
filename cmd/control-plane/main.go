@@ -1,25 +1,23 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"net/http"
+
+	"github.com/vitkarpov/agentic-ci/internal/api"
+	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
 var version = "dev"
 
 func main() {
-	log.Printf("Version %s\n", version)
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", healthz)
+	log.Printf("version %s", version)
+
+	store := run.NewMemoryStore()
+	srv := api.NewServer(store)
 
 	log.Println("listening on :8080")
-	if err := http.ListenAndServe(":8080", mux); err != nil {
+	if err := http.ListenAndServe(":8080", srv.Routes()); err != nil {
 		log.Fatal(err)
 	}
-}
-
-func healthz(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprint(w, `{"status": "ok"}`)
 }
