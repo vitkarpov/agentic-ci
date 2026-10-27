@@ -243,3 +243,12 @@ wg.Wait()
 - после `wg.Wait()`, уже в горутине теста: цикл по 100 id, `GetByID` каждого, тут можно и `t.Fatalf`.
 
 **`clean` не удаляет `coverage.out`.** В `.gitignore` файл уже есть, а в `clean` нет: `rm -f coverage.out`.
+
+### После ревью
+
+- В горутинах проверяются ошибки `Save`/`GetByID` и `got.ID == id` через `t.Errorf` + `return`.
+- После `wg.Wait()` цикл по всем 100 id в горутине теста, тут уже `t.Fatalf`.
+- Количество вынесено в `const n = 100`, чтобы два цикла не разошлись.
+- `clean` удаляет `coverage.out`.
+
+Проверка: если `Save` пишет в map не под тем ключом (`r.ID+"x"`), тест падает с `GetByID("run-40") error = run not found`. До исправления он бы прошёл.

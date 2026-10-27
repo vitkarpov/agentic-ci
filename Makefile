@@ -20,3 +20,4 @@ run: build
 
 clean:
 	rm -rf $(BIN_DIR)
+	rm -f coverage.out

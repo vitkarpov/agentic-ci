@@ -79,19 +79,41 @@ func TestMemoryStore_GetByID(t *testing.T) {
 func TestMemoryStore_Concurrent(t *testing.T) {
 	s := run.NewMemoryStore()
 
+	const n = 100
+
 	var wg sync.WaitGroup
-	for i := range 100 {
+	for i := range n {
 		wg.Go(func() {
 			id := fmt.Sprintf("run-%d", i)
-			s.Save(t.Context(), run.Run{
+			err := s.Save(t.Context(), run.Run{
 				ID:        id,
 				Repo:      "acme/app",
 				Commit:    "abc",
 				Status:    run.StatusQueued,
 				CreatedAt: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC),
 			})
-			s.GetByID(t.Context(), id)
+			if err != nil {
+				t.Errorf("Save(%q) error = %v", id, err)
+				return
+			}
+
+			got, err := s.GetByID(t.Context(), id)
+			if err != nil {
+				t.Errorf("GetByID(%q) error = %v", id, err)
+				return
+			}
+			if got.ID != id {
+				t.Errorf("GetByID(%q).ID = %q, want %q", id, got.ID, id)
+			}
 		})
 	}
 	wg.Wait()
+
+	// All goroutines are done: back on the test goroutine, so Fatalf is fine.
+	for i := range n {
+		id := fmt.Sprintf("run-%d", i)
+		if _, err := s.GetByID(t.Context(), id); err != nil {
+			t.Fatalf("after Wait: GetByID(%q) error = %v", id, err)
+		}
+	}
 }
