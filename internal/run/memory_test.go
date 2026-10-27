@@ -1,7 +1,6 @@
 package run_test
 
 import (
-	"context"
 	"errors"
 	"testing"
 	"time"
@@ -10,22 +9,23 @@ import (
 )
 
 func TestMemoryStore_GetByID(t *testing.T) {
+	createdAt := time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
 	r1 := run.Run{
 		ID:        "abc",
 		Repo:      "foo",
 		Commit:    "bar",
 		Status:    run.StatusQueued,
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: createdAt,
 	}
 	r1Updated := run.Run{
 		ID:        "abc",
 		Repo:      "foo",
 		Commit:    "baz",
 		Status:    run.StatusQueued,
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: createdAt,
 	}
 
-	var tests = []struct {
+	tests := []struct {
 		name    string
 		seed    []run.Run
 		id      string
@@ -57,18 +57,18 @@ func TestMemoryStore_GetByID(t *testing.T) {
 			s := run.NewMemoryStore()
 
 			for _, r := range tt.seed {
-				if err := s.Save(context.Background(), r); err != nil {
-					t.Fatalf("Save result %s", err)
+				if err := s.Save(t.Context(), r); err != nil {
+					t.Fatalf("Save(%+v) error = %v", r, err)
 				}
 			}
 
-			got, err := s.GetByID(context.Background(), tt.id)
+			got, err := s.GetByID(t.Context(), tt.id)
 
 			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("Unexpected error %s", err)
+				t.Errorf("GetByID(%q) error = %v, want %v", tt.id, err, tt.wantErr)
 			}
 			if got != tt.want {
-				t.Errorf("Unexpected result %s", got)
+				t.Errorf("GetByID(%q) = %+v, want %+v", tt.id, got, tt.want)
 			}
 		})
 	}
