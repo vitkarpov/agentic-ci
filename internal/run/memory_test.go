@@ -2,6 +2,8 @@ package run_test
 
 import (
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,4 +74,24 @@ func TestMemoryStore_GetByID(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMemoryStore_Concurrent(t *testing.T) {
+	s := run.NewMemoryStore()
+
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Go(func() {
+			id := fmt.Sprintf("run-%d", i)
+			s.Save(t.Context(), run.Run{
+				ID:        id,
+				Repo:      "acme/app",
+				Commit:    "abc",
+				Status:    run.StatusQueued,
+				CreatedAt: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC),
+			})
+			s.GetByID(t.Context(), id)
+		})
+	}
+	wg.Wait()
 }
