@@ -2,10 +2,12 @@ package api_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vitkarpov/agentic-ci/internal/api"
 	"github.com/vitkarpov/agentic-ci/internal/run"
@@ -79,6 +81,65 @@ func TestCreateRun(t *testing.T) {
 			}
 			if got.Error == "" {
 				t.Errorf("error message is empty")
+			}
+		})
+	}
+}
+
+func TestGetRun(t *testing.T) {
+	store := run.NewMemoryStore()
+	existing := run.Run{
+		ID:        "abc",
+		Repo:      "acme/app",
+		Commit:    "123",
+		Status:    run.StatusQueued,
+		CreatedAt: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC),
+	}
+	store.Save(t.Context(), existing)
+	tests := []struct {
+		name       string
+		id         string
+		wantStatus int
+	}{
+		{
+			name:       "existing run",
+			id:         "abc",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "missing run",
+			id:         "none",
+			wantStatus: http.StatusNotFound,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := api.NewServer(store)
+			req := httptest.NewRequest("GET", fmt.Sprintf("/runs/%s", tt.id), nil)
+			rec := httptest.NewRecorder()
+			srv.Routes().ServeHTTP(rec, req)
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("GET /runs/%q: status = %d, want %d", tt.id, rec.Code, tt.wantStatus)
+			}
+			if rec.Code == http.StatusNotFound {
+				var got struct {
+					Error string `json:"error"`
+				}
+				if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+					t.Fatalf("decode error response: %v", err)
+				}
+				if got.Error == "" {
+					t.Errorf("error message is empty")
+				}
+			} else {
+				var got run.Run
+				if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+					t.Fatalf("decode response: %v", err)
+				}
+				if got != existing {
+					t.Errorf("Expected %+v but received %+v", existing, got)
+				}
 			}
 		})
 	}
