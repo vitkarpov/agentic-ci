@@ -2,7 +2,6 @@ package api_test
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,7 +24,7 @@ func TestCreateRun(t *testing.T) {
 			wantStatus: http.StatusCreated,
 		},
 		{
-			name:       "invalid",
+			name:       "invalid JSON",
 			body:       `{"repo`,
 			wantStatus: http.StatusBadRequest,
 		},
@@ -40,7 +39,7 @@ func TestCreateRun(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 		},
 		{
-			name:       "empty",
+			name:       "empty object",
 			body:       `{}`,
 			wantStatus: http.StatusBadRequest,
 		},
@@ -49,38 +48,31 @@ func TestCreateRun(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := api.NewServer(run.NewMemoryStore())
-			req := httptest.NewRequest("POST", "/runs", strings.NewReader(tt.body))
+			req := httptest.NewRequest(http.MethodPost, "/runs", strings.NewReader(tt.body))
 			rec := httptest.NewRecorder()
+
 			srv.Routes().ServeHTTP(rec, req)
+
 			if rec.Code != tt.wantStatus {
 				t.Fatalf("POST /runs %q: status = %d, want %d; body: %s", tt.body, rec.Code, tt.wantStatus, rec.Body)
 			}
-
-			if tt.wantStatus == http.StatusCreated {
-				var got run.Run
-				if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-					t.Fatalf("decode response: %v", err)
-				}
-				if got.ID == "" {
-					t.Errorf("ID is empty, want generated id")
-				}
-				if got.Status != run.StatusQueued {
-					t.Errorf("Status = %q, want %q", got.Status, run.StatusQueued)
-				}
-				if got.Repo != "acme/app" || got.Commit != "abc" {
-					t.Errorf("Repo, Commit = %q, %q, want %q, %q", got.Repo, got.Commit, "acme/app", "abc")
-				}
+			if tt.wantStatus != http.StatusCreated {
+				assertErrorBody(t, rec)
 				return
 			}
 
-			var got struct {
-				Error string `json:"error"`
-			}
+			var got run.Run
 			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-				t.Fatalf("decode error response: %v", err)
+				t.Fatalf("decode response: %v", err)
 			}
-			if got.Error == "" {
-				t.Errorf("error message is empty")
+			if got.ID == "" {
+				t.Errorf("ID is empty, want generated id")
+			}
+			if got.Status != run.StatusQueued {
+				t.Errorf("Status = %q, want %q", got.Status, run.StatusQueued)
+			}
+			if got.Repo != "acme/app" || got.Commit != "abc" {
+				t.Errorf("Repo, Commit = %q, %q, want %q, %q", got.Repo, got.Commit, "acme/app", "abc")
 			}
 		})
 	}
@@ -95,7 +87,10 @@ func TestGetRun(t *testing.T) {
 		Status:    run.StatusQueued,
 		CreatedAt: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC),
 	}
-	store.Save(t.Context(), existing)
+	if err := store.Save(t.Context(), existing); err != nil {
+		t.Fatalf("Save(%+v) error = %v", existing, err)
+	}
+
 	tests := []struct {
 		name       string
 		id         string
@@ -116,31 +111,53 @@ func TestGetRun(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := api.NewServer(store)
-			req := httptest.NewRequest("GET", fmt.Sprintf("/runs/%s", tt.id), nil)
+			req := httptest.NewRequest(http.MethodGet, "/runs/"+tt.id, nil)
 			rec := httptest.NewRecorder()
+
 			srv.Routes().ServeHTTP(rec, req)
+
 			if rec.Code != tt.wantStatus {
-				t.Fatalf("GET /runs/%q: status = %d, want %d", tt.id, rec.Code, tt.wantStatus)
+				t.Fatalf("GET /runs/%s: status = %d, want %d; body: %s", tt.id, rec.Code, tt.wantStatus, rec.Body)
 			}
-			if rec.Code == http.StatusNotFound {
-				var got struct {
-					Error string `json:"error"`
-				}
-				if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-					t.Fatalf("decode error response: %v", err)
-				}
-				if got.Error == "" {
-					t.Errorf("error message is empty")
-				}
-			} else {
-				var got run.Run
-				if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-					t.Fatalf("decode response: %v", err)
-				}
-				if got != existing {
-					t.Errorf("Expected %+v but received %+v", existing, got)
-				}
+			if tt.wantStatus != http.StatusOK {
+				assertErrorBody(t, rec)
+				return
+			}
+
+			var got run.Run
+			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if got.ID != existing.ID {
+				t.Errorf("GET /runs/%s: ID = %q, want %q", tt.id, got.ID, existing.ID)
+			}
+			if got.Repo != existing.Repo {
+				t.Errorf("GET /runs/%s: Repo = %q, want %q", tt.id, got.Repo, existing.Repo)
+			}
+			if got.Commit != existing.Commit {
+				t.Errorf("GET /runs/%s: Commit = %q, want %q", tt.id, got.Commit, existing.Commit)
+			}
+			if got.Status != existing.Status {
+				t.Errorf("GET /runs/%s: Status = %q, want %q", tt.id, got.Status, existing.Status)
+			}
+			if !got.CreatedAt.Equal(existing.CreatedAt) {
+				t.Errorf("GET /runs/%s: CreatedAt = %v, want %v", tt.id, got.CreatedAt, existing.CreatedAt)
 			}
 		})
+	}
+}
+
+// assertErrorBody checks that the response is a JSON error with a non-empty message.
+func assertErrorBody(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+
+	var got struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+		t.Fatalf("decode error response: %v; body: %s", err, rec.Body)
+	}
+	if got.Error == "" {
+		t.Errorf("error message is empty")
 	}
 }
