@@ -3,13 +3,17 @@ BIN_DIR := bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -X main.version=$(VERSION)
 
-.PHONY: build test run clean
+.PHONY: build test run clean cover
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
 
 test:
-	go test ./...
+	go test -race -coverprofile=coverage.out ./...
+	go tool cover -func=coverage.out
+
+cover: test
+	go tool cover -html=coverage.out
 
 run: build
 	./$(BIN_DIR)/$(BINARY)
