@@ -37,6 +37,9 @@ func Load() (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("SHUTDOWN_TIMEOUT=%q: %w", v, err)
 		}
+		if d <= 0 {
+			return Config{}, fmt.Errorf("SHUTDOWN_TIMEOUT=%q: invalid", v)
+		}
 		cfg.ShutdownTimeout = d
 	}
 
