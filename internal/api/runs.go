@@ -32,7 +32,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 
 	rn, err := s.queueRun(r.Context(), req.Repo, req.Commit)
 	if err != nil {
-		s.logger.Error("save run", "err", err, "run_id", rn.ID)
+		s.logger.Error("save run", "err", err)
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
