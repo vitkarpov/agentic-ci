@@ -166,7 +166,7 @@ func assertErrorBody(t *testing.T, rec *httptest.ResponseRecorder) {
 
 var testSecret = []byte("test-secret")
 
-func newTestServer(t *testing.T, store run.RunStore) http.Handler {
+func newTestServer(t *testing.T, store run.Store) http.Handler {
 	t.Helper()
 	return api.NewServer(store, slog.New(slog.DiscardHandler), testSecret).Routes()
 }

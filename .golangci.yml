@@ -1,0 +1,15 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - gosec
+    - revive
+    - errorlint
+    - misspell
+    - usestdlibvars
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

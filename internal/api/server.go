@@ -1,3 +1,4 @@
+// Package api implements the control plane HTTP API.
 package api
 
 import (
@@ -7,16 +8,20 @@ import (
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
+// Server holds the dependencies of the HTTP handlers.
 type Server struct {
-	store  run.RunStore
+	store  run.Store
 	logger *slog.Logger
 	secret []byte
 }
 
-func NewServer(store run.RunStore, logger *slog.Logger, secret []byte) *Server {
+// NewServer returns a Server that keeps runs in store and verifies GitHub
+// webhook signatures with secret.
+func NewServer(store run.Store, logger *slog.Logger, secret []byte) *Server {
 	return &Server{store: store, logger: logger, secret: secret}
 }
 
+// Routes returns the handler with all API endpoints registered.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
@@ -26,6 +31,6 @@ func (s *Server) Routes() http.Handler {
 	return mux
 }
 
-func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
+func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

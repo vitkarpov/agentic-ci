@@ -26,16 +26,16 @@ func prEvent(action, repo, sha string) string {
 		action, sha, repo)
 }
 
-// countingStore wraps a RunStore and counts Save calls, so tests can check
+// countingStore wraps a Store and counts Save calls, so tests can check
 // that rejected requests didn't save anything.
 type countingStore struct {
-	run.RunStore
+	run.Store
 	saves int
 }
 
 func (s *countingStore) Save(ctx context.Context, r run.Run) error {
 	s.saves++
-	return s.RunStore.Save(ctx, r)
+	return s.Store.Save(ctx, r)
 }
 
 func TestGitHubHook(t *testing.T) {
@@ -148,7 +148,7 @@ func TestGitHubHook(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := &countingStore{RunStore: run.NewMemoryStore()}
+			store := &countingStore{Store: run.NewMemoryStore()}
 			srv := newTestServer(t, store)
 
 			req := httptest.NewRequest(http.MethodPost, "/webhooks/github", strings.NewReader(tt.body))

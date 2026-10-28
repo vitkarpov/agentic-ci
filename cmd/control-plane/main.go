@@ -1,3 +1,6 @@
+// Control-plane is the agentic-ci API server: it accepts GitHub webhooks and
+// manages CI runs. Configuration comes from environment variables, see
+// internal/config.
 package main
 
 import (

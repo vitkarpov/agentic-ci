@@ -1,3 +1,4 @@
+// Package config loads the service configuration from environment variables.
 package config
 
 import (
@@ -7,13 +8,16 @@ import (
 	"time"
 )
 
+// Config is the service configuration.
 type Config struct {
-	Addr            string
-	LogLevel        slog.Level
-	ShutdownTimeout time.Duration
-	WebhookSecret   string
+	Addr            string        // HTTP_ADDR, default ":8080"
+	LogLevel        slog.Level    // LOG_LEVEL, default info
+	ShutdownTimeout time.Duration // SHUTDOWN_TIMEOUT, default 10s, must be positive
+	WebhookSecret   string        // GITHUB_WEBHOOK_SECRET, required
 }
 
+// Load reads Config from the environment. Unset or empty variables get their
+// defaults; an invalid value or a missing required variable is an error.
 func Load() (Config, error) {
 	cfg := Config{
 		Addr:            ":8080",
