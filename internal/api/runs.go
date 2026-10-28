@@ -36,7 +36,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now().UTC(),
 	}
 	if err := s.store.Save(r.Context(), rn); err != nil {
-		s.logger.Error("Save response", "err", err)
+		s.logger.Error("save run", "err", err, "run_id", rn.ID)
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
@@ -52,7 +52,7 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.logger.Error("GetByID response", "err", err)
+		s.logger.Error("get run", "err", err, "run_id", id)
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}

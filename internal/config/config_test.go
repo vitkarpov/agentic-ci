@@ -48,6 +48,20 @@ func TestConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "negative timeout",
+			env: map[string]string{
+				"SHUTDOWN_TIMEOUT": "-5s",
+			},
+			wantErr: true,
+		},
+		{
+			name: "zero timeout",
+			env: map[string]string{
+				"SHUTDOWN_TIMEOUT": "0s",
+			},
+			wantErr: true,
+		},
+		{
 			name: "invalid log level",
 			env: map[string]string{
 				"HTTP_ADDR":        ":8081",
