@@ -10,10 +10,11 @@ import (
 type Server struct {
 	store  run.RunStore
 	logger *slog.Logger
+	secret []byte
 }
 
-func NewServer(store run.RunStore, logger *slog.Logger) *Server {
-	return &Server{store: store, logger: logger}
+func NewServer(store run.RunStore, logger *slog.Logger, secret []byte) *Server {
+	return &Server{store: store, logger: logger, secret: secret}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -21,6 +22,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("POST /runs", s.createRun)
 	mux.HandleFunc("GET /runs/{id}", s.getRun)
+	mux.HandleFunc("POST /webhooks/github", s.githubHook)
 	return mux
 }
 

@@ -1,10 +1,12 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -28,14 +30,8 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rn := run.Run{
-		ID:        newID(),
-		Repo:      req.Repo,
-		Commit:    req.Commit,
-		Status:    run.StatusQueued,
-		CreatedAt: time.Now().UTC(),
-	}
-	if err := s.store.Save(r.Context(), rn); err != nil {
+	rn, err := s.queueRun(r.Context(), req.Repo, req.Commit)
+	if err != nil {
 		s.logger.Error("save run", "err", err, "run_id", rn.ID)
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
@@ -64,4 +60,18 @@ func newID() string {
 	b := make([]byte, 8)
 	rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func (s *Server) queueRun(ctx context.Context, repo string, commit string) (run.Run, error) {
+	rn := run.Run{
+		ID:        newID(),
+		Repo:      repo,
+		Commit:    commit,
+		Status:    run.StatusQueued,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := s.store.Save(ctx, rn); err != nil {
+		return run.Run{}, fmt.Errorf("save run %s: %w", rn.ID, err)
+	}
+	return rn, nil
 }

@@ -16,7 +16,7 @@ cover: test
 	go tool cover -html=coverage.out
 
 run: build
-	./$(BIN_DIR)/$(BINARY)
+	GITHUB_WEBHOOK_SECRET=secret ./$(BIN_DIR)/$(BINARY)
 
 clean:
 	rm -rf $(BIN_DIR)

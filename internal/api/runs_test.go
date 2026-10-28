@@ -48,11 +48,12 @@ func TestCreateRun(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := api.NewServer(run.NewMemoryStore(), slog.New(slog.DiscardHandler))
+			store := run.NewMemoryStore()
+			routes := newTestServer(t, store)
 			req := httptest.NewRequest(http.MethodPost, "/runs", strings.NewReader(tt.body))
 			rec := httptest.NewRecorder()
 
-			srv.Routes().ServeHTTP(rec, req)
+			routes.ServeHTTP(rec, req)
 
 			if rec.Code != tt.wantStatus {
 				t.Fatalf("POST /runs %q: status = %d, want %d; body: %s", tt.body, rec.Code, tt.wantStatus, rec.Body)
@@ -111,11 +112,11 @@ func TestGetRun(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := api.NewServer(store, slog.New(slog.DiscardHandler))
+			routes := newTestServer(t, store)
 			req := httptest.NewRequest(http.MethodGet, "/runs/"+tt.id, nil)
 			rec := httptest.NewRecorder()
 
-			srv.Routes().ServeHTTP(rec, req)
+			routes.ServeHTTP(rec, req)
 
 			if rec.Code != tt.wantStatus {
 				t.Fatalf("GET /runs/%s: status = %d, want %d; body: %s", tt.id, rec.Code, tt.wantStatus, rec.Body)
@@ -161,4 +162,10 @@ func assertErrorBody(t *testing.T, rec *httptest.ResponseRecorder) {
 	if got.Error == "" {
 		t.Errorf("error message is empty")
 	}
+}
+
+func newTestServer(t *testing.T, store run.RunStore) http.Handler {
+	t.Helper()
+	var testSecret = []byte("test-secret")
+	return api.NewServer(store, slog.New(slog.DiscardHandler), testSecret).Routes()
 }

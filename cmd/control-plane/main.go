@@ -36,7 +36,7 @@ func serve() error {
 	defer stop()
 
 	store := run.NewMemoryStore()
-	srv := api.NewServer(store, logger)
+	srv := api.NewServer(store, logger, []byte(cfg.WebhookSecret))
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Routes(),
