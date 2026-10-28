@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"time"
 
@@ -21,11 +20,11 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	var req createRunRequest
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MB
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		s.writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	if req.Repo == "" || req.Commit == "" {
-		writeError(w, http.StatusBadRequest, "missing repo or commit")
+		s.writeError(w, http.StatusBadRequest, "missing repo or commit")
 		return
 	}
 
@@ -37,28 +36,28 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now().UTC(),
 	}
 	if err := s.store.Save(r.Context(), rn); err != nil {
-		log.Printf("save response: %v", err)
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		s.logger.Error("Save response", "err", err)
+		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, rn)
+	s.writeJSON(w, http.StatusCreated, rn)
 }
 
 func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rn, err := s.store.GetByID(r.Context(), id)
 	if errors.Is(err, run.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "run not found")
+		s.writeError(w, http.StatusNotFound, "run not found")
 		return
 	}
 	if err != nil {
-		log.Printf("GetByID response: %v", err)
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		s.logger.Error("GetByID response", "err", err)
+		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, rn)
+	s.writeJSON(w, http.StatusOK, rn)
 }
 
 func newID() string {

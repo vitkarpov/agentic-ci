@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,7 +48,7 @@ func TestCreateRun(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := api.NewServer(run.NewMemoryStore())
+			srv := api.NewServer(run.NewMemoryStore(), slog.New(slog.DiscardHandler))
 			req := httptest.NewRequest(http.MethodPost, "/runs", strings.NewReader(tt.body))
 			rec := httptest.NewRecorder()
 
@@ -110,7 +111,7 @@ func TestGetRun(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := api.NewServer(store)
+			srv := api.NewServer(store, slog.New(slog.DiscardHandler))
 			req := httptest.NewRequest(http.MethodGet, "/runs/"+tt.id, nil)
 			rec := httptest.NewRecorder()
 

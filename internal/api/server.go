@@ -1,17 +1,19 @@
 package api
 
 import (
+	"log/slog"
 	"net/http"
 
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
 type Server struct {
-	store run.RunStore
+	store  run.RunStore
+	logger *slog.Logger
 }
 
-func NewServer(store run.RunStore) *Server {
-	return &Server{store}
+func NewServer(store run.RunStore, logger *slog.Logger) *Server {
+	return &Server{store, logger}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -23,5 +25,5 @@ func (s *Server) Routes() http.Handler {
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

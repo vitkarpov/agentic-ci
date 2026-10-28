@@ -2,7 +2,9 @@ package main
 
 import (
 	"log"
+	"log/slog"
 	"net/http"
+	"os"
 
 	"github.com/vitkarpov/agentic-ci/internal/api"
 	"github.com/vitkarpov/agentic-ci/internal/config"
@@ -12,16 +14,16 @@ import (
 var version = "dev"
 
 func main() {
-	log.Printf("version %s", version)
-
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatal(err)
 	}
-	store := run.NewMemoryStore()
-	srv := api.NewServer(store)
 
-	log.Println("listening on" + cfg.Addr)
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	store := run.NewMemoryStore()
+	srv := api.NewServer(store, logger)
+
+	logger.Info("listening", "address", cfg.Addr, "version", version)
 	if err := http.ListenAndServe(cfg.Addr, srv.Routes()); err != nil {
 		log.Fatal(err)
 	}
