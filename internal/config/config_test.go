@@ -1,0 +1,87 @@
+package config_test
+
+import (
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/vitkarpov/agentic-ci/internal/config"
+)
+
+func TestConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		want    config.Config
+		wantErr bool
+	}{
+		{
+			name: "defaults",
+			env:  nil,
+			want: config.Config{
+				Addr:            ":8080",
+				LogLevel:        slog.LevelInfo,
+				ShutdownTimeout: 10 * time.Second,
+			},
+		},
+		{
+			name: "all set",
+			env: map[string]string{
+				"HTTP_ADDR":        ":8081",
+				"LOG_LEVEL":        "debug",
+				"SHUTDOWN_TIMEOUT": "5s",
+			},
+			want: config.Config{
+				Addr:            ":8081",
+				LogLevel:        slog.LevelDebug,
+				ShutdownTimeout: 5 * time.Second,
+			},
+		},
+		{
+			name: "invalid timeout",
+			env: map[string]string{
+				"HTTP_ADDR":        ":8081",
+				"LOG_LEVEL":        "debug",
+				"SHUTDOWN_TIMEOUT": "300",
+			},
+			want:    config.Config{},
+			wantErr: true,
+		},
+		{
+			name: "invalid log level",
+			env: map[string]string{
+				"HTTP_ADDR":        ":8081",
+				"LOG_LEVEL":        "foo",
+				"SHUTDOWN_TIMEOUT": "5s",
+			},
+			want:    config.Config{},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, k := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT"} {
+				t.Setenv(k, "")
+			}
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			got, err := config.Load()
+
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Load() = %+v, want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v, want nil", err)
+			}
+			if got != tt.want {
+				t.Errorf("Load() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
