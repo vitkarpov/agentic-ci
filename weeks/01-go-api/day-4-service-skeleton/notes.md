@@ -278,6 +278,24 @@ curl -X POST localhost:8080/webhooks/github -H "X-GitHub-Event: pull_request" -H
 - Комментарий к `maxGitHubBodySize`, откуда число (лимит GitHub), и doc-комментарий к `githubHook`.
 - Коммит `100% coverage for webhook handler`, а на деле `githubHook` покрыт на 90.6%: не покрыта ветка `500`. Её, как и `500` в `createRun`/`getRun`, проверим fake-store, который всегда возвращает ошибку. `countingStore` — уже почти он.
 
+### После ревью
+
+В начале обработчика логгер для запроса:
+
+```go
+event := r.Header.Get("X-GitHub-Event")
+logger := s.logger.With("delivery", r.Header.Get("X-GitHub-Delivery"), "event", event)
+```
+
+Дальше все записи идут через `logger`, и `delivery`/`event` есть в каждой без повторения: в `Warn("invalid webhook signature")`, в `Error("save run")` и в `Info("run queued from webhook")`. Заголовки читать до проверки подписи безопасно: это не разбор тела, а в лог они попадают как строки. В лог не пишем ни подпись, ни тело.
+
+```
+{"level":"INFO","msg":"run queued from webhook","delivery":"d-ok","event":"pull_request","repo":"acme/app","sha":"abc123","run_id":"..."}
+{"level":"WARN","msg":"invalid webhook signature","delivery":"d-bad","event":"pull_request"}
+```
+
+`Warn`, а не `Error`: одиночный неподписанный запрос — это чей-то мусор из интернета, не сбой сервиса. А вот поток таких `Warn` по каждой доставке — сигнал, что разошёлся секрет; на это потом можно повесить алерт (неделя 6).
+
 ### Вопросы для самопроверки
 
 **Почему подпись проверяется до разбора JSON?** Всё, что пришло без валидной подписи, — от неизвестно кого. Разбор — это работа (CPU, память) и поверхность атаки: баг в парсере или в нашей логике становится доступен любому в интернете. После проверки подписи мы знаем, что тело от GitHub и не изменено, и только тогда на него смотрим.

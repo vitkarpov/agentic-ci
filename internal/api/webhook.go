@@ -44,6 +44,9 @@ func verifySignature(secret, body []byte, header string) bool {
 const maxGitHubBodySize int64 = 25 << 20
 
 func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
+	event := r.Header.Get("X-GitHub-Event")
+	logger := s.logger.With("delivery", r.Header.Get("X-GitHub-Delivery"), "event", event)
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxGitHubBodySize)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -51,11 +54,11 @@ func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !verifySignature(s.secret, body, r.Header.Get("X-Hub-Signature-256")) {
+		logger.Warn("invalid webhook signature")
 		s.writeError(w, http.StatusUnauthorized, "invalid signature")
 		return
 	}
 
-	event := r.Header.Get("X-GitHub-Event")
 	if event == "ping" {
 		w.WriteHeader(http.StatusOK)
 		return
@@ -82,11 +85,11 @@ func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 
 	rn, err := s.queueRun(r.Context(), req.Repository.FullName, req.PullRequest.Head.SHA)
 	if err != nil {
-		s.logger.Error("save run", "err", err)
+		logger.Error("save run", "err", err)
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	s.logger.Info("run queued from webhook", "delivery", r.Header.Get("X-GitHub-Delivery"), "repo", rn.Repo, "sha", rn.Commit, "run_id", rn.ID)
+	logger.Info("run queued from webhook", "repo", rn.Repo, "sha", rn.Commit, "run_id", rn.ID)
 
 	s.writeJSON(w, http.StatusCreated, rn)
 }
