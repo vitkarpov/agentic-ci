@@ -86,7 +86,7 @@ func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	s.logger.Info("github event", "delivery", r.Header.Get("X-GitHub-Delivery"), "repo", rn.Repo, "sha", rn.Commit, "run_id", rn.ID)
+	s.logger.Info("run queued from webhook", "delivery", r.Header.Get("X-GitHub-Delivery"), "repo", rn.Repo, "sha", rn.Commit, "run_id", rn.ID)
 
 	s.writeJSON(w, http.StatusCreated, rn)
 }
