@@ -17,32 +17,38 @@ func TestConfig(t *testing.T) {
 	}{
 		{
 			name: "defaults",
-			env:  nil,
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+			},
 			want: config.Config{
 				Addr:            ":8080",
 				LogLevel:        slog.LevelInfo,
 				ShutdownTimeout: 10 * time.Second,
+				WebhookSecret:   "secret",
 			},
 		},
 		{
 			name: "all set",
 			env: map[string]string{
-				"HTTP_ADDR":        ":8081",
-				"LOG_LEVEL":        "debug",
-				"SHUTDOWN_TIMEOUT": "5s",
+				"HTTP_ADDR":             ":8081",
+				"LOG_LEVEL":             "debug",
+				"SHUTDOWN_TIMEOUT":      "5s",
+				"GITHUB_WEBHOOK_SECRET": "secret",
 			},
 			want: config.Config{
 				Addr:            ":8081",
 				LogLevel:        slog.LevelDebug,
 				ShutdownTimeout: 5 * time.Second,
+				WebhookSecret:   "secret",
 			},
 		},
 		{
 			name: "invalid timeout",
 			env: map[string]string{
-				"HTTP_ADDR":        ":8081",
-				"LOG_LEVEL":        "debug",
-				"SHUTDOWN_TIMEOUT": "300",
+				"HTTP_ADDR":             ":8081",
+				"LOG_LEVEL":             "debug",
+				"SHUTDOWN_TIMEOUT":      "300",
+				"GITHUB_WEBHOOK_SECRET": "secret",
 			},
 			want:    config.Config{},
 			wantErr: true,
@@ -50,25 +56,33 @@ func TestConfig(t *testing.T) {
 		{
 			name: "negative timeout",
 			env: map[string]string{
-				"SHUTDOWN_TIMEOUT": "-5s",
+				"SHUTDOWN_TIMEOUT":      "-5s",
+				"GITHUB_WEBHOOK_SECRET": "secret",
 			},
 			wantErr: true,
 		},
 		{
 			name: "zero timeout",
 			env: map[string]string{
-				"SHUTDOWN_TIMEOUT": "0s",
+				"SHUTDOWN_TIMEOUT":      "0s",
+				"GITHUB_WEBHOOK_SECRET": "secret",
 			},
 			wantErr: true,
 		},
 		{
 			name: "invalid log level",
 			env: map[string]string{
-				"HTTP_ADDR":        ":8081",
-				"LOG_LEVEL":        "foo",
-				"SHUTDOWN_TIMEOUT": "5s",
+				"HTTP_ADDR":             ":8081",
+				"LOG_LEVEL":             "foo",
+				"SHUTDOWN_TIMEOUT":      "5s",
+				"GITHUB_WEBHOOK_SECRET": "secret",
 			},
 			want:    config.Config{},
+			wantErr: true,
+		},
+		{
+			name:    "no webhook secret",
+			env:     nil,
 			wantErr: true,
 		},
 	}

@@ -11,6 +11,7 @@ type Config struct {
 	Addr            string
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
+	WebhookSecret   string
 }
 
 func Load() (Config, error) {
@@ -18,6 +19,11 @@ func Load() (Config, error) {
 		Addr:            ":8080",
 		LogLevel:        slog.LevelInfo,
 		ShutdownTimeout: 10 * time.Second,
+		WebhookSecret:   os.Getenv("GITHUB_WEBHOOK_SECRET"),
+	}
+
+	if cfg.WebhookSecret == "" {
+		return Config{}, fmt.Errorf("GITHUB_WEBHOOK_SECRET is empty")
 	}
 
 	if v := os.Getenv("HTTP_ADDR"); v != "" {
