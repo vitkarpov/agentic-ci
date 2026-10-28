@@ -3,6 +3,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
@@ -25,5 +26,6 @@ func (s *Server) Routes() http.Handler {
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
+	time.Sleep(5 * time.Second)
 	s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
