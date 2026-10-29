@@ -5,7 +5,13 @@ LDFLAGS := -X main.version=$(VERSION)
 
 DATABASE_URL ?= postgres://agentic:agentic@localhost:5432/agentic_ci?sslmode=disable
 
-.PHONY: build test run clean cover lint fmt db-up db-down db-reset psql
+export GOOSE_DRIVER=postgres
+export GOOSE_DBSTRING=$(DATABASE_URL)
+export GOOSE_MIGRATION_DIR=migrations
+
+.PHONY: build test run clean cover lint fmt \
+	db-up db-down db-reset psql \
+	migrate migrate-down migrate-status migrate-new
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
@@ -37,6 +43,19 @@ db-reset:
 
 psql:
 	docker compose exec postgres psql -U agentic -d agentic_ci
+
+migrate:
+	go tool goose up
+
+migrate-down:
+	go tool goose down
+
+migrate-status:
+	go tool goose status
+
+migrate-new:
+	$(if $(name),,$(error usage: make migrate-new name=<name>))
+	go tool goose -s create $(name) sql
 
 clean:
 	rm -rf $(BIN_DIR)
