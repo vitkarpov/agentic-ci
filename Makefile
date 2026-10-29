@@ -3,7 +3,9 @@ BIN_DIR := bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -X main.version=$(VERSION)
 
-.PHONY: build test run clean cover lint fmt
+DATABASE_URL ?= postgres://agentic:agentic@localhost:5432/agentic_ci?sslmode=disable
+
+.PHONY: build test run clean cover lint fmt db-up db-down db-reset psql
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
@@ -23,6 +25,18 @@ lint:
 
 fmt:
 	golangci-lint fmt ./...
+
+db-up:
+	docker compose up -d --wait postgres
+
+db-down:
+	docker compose down
+
+db-reset:
+	docker compose down -v
+
+psql:
+	docker compose exec postgres psql -U agentic -d agentic_ci
 
 clean:
 	rm -rf $(BIN_DIR)
