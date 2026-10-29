@@ -135,3 +135,143 @@ goose run: failed to collect migrations: no migration files found
 - Каждая миграция по умолчанию выполняется в своей транзакции вместе с записью в `goose_db_version`. Упала на середине — откатилась целиком, версия не записалась.
 - `-- +goose NO TRANSACTION` — для команд, которые нельзя выполнять в транзакции, например `CREATE INDEX CONCURRENTLY`. Тогда при ошибке на середине база может остаться в промежуточном состоянии, такие миграции лучше делать из одной команды.
 - `-- +goose StatementBegin` / `StatementEnd` — для функций и `DO $$ ... $$`: goose делит файл на запросы по `;`, а внутри тела функции `;` тоже есть.
+
+## Шаг 4: первая миграция (`migrations/00001_init.sql`)
+
+Три таблицы: `runs`, `checks`, `webhook_deliveries` и домен `run_status`. Правила из `docs/run-lifecycle.md` записаны ограничениями, чтобы база отклоняла неверные данные, даже если в Go-коде баг.
+
+### ID: UUIDv7, а не 16 hex-символов
+
+| | hex-16 в `text` | UUIDv4 в `uuid` | UUIDv7 в `uuid` |
+|---|---|---|---|
+| Случайных бит | 64 | 122 | 74 + 48 бит времени (мс) |
+| Размер в Postgres | 17 байт | 16 байт | 16 байт |
+| Сортируется по времени | нет | нет | **да** |
+| Вставка в B-tree | в случайное место | в случайное место | в конец |
+| Формат проверяет база | нет | да | да |
+| Генерация в PG 17 | – | `gen_random_uuid()` | нет (`uuidv7()` только с PG 18) |
+
+- Коллизии не аргумент: для 50% шанса одной коллизии в 64 битах нужно ~2³² ≈ 4 млрд ID. Да и коллизия просто уронит INSERT на PK.
+- Размер почти одинаковый. Дорого хранить UUID как `text` (37 байт), а не сам UUID.
+- `uuid` сравнивается побайтно, `text` — по правилам collation, медленнее.
+- Случайные ключи вставляются по всему индексу: расщепления страниц, раздутый индекс, больше WAL. UUIDv7 растёт монотонно, как `bigserial`. На нашем масштабе незаметно, но поэтому v7 и стал стандартом.
+- Порядок даёт keyset-пагинацию: `WHERE id < $cursor ORDER BY id DESC` (CLI на неделе 6).
+- UUIDv7 раскрывает время создания. Для CI-run это не секрет, `created_at` и так в API.
+- **Без `DEFAULT` у `runs.id`.** `gen_random_uuid()` в PG 17 — это v4, одна строка, вставленная руками, сломает порядок. Если Go-код забудет ID, пусть будет ошибка `null value in column "id"`, а не тихий v4.
+- `webhook_deliveries.delivery_id` — `text`, хотя `X-GitHub-Delivery` похож на UUID. Формат чужой: поменяет GitHub — колонка `uuid` начнёт отклонять доставки. Правило: свои ID — свой тип, внешние — `text`.
+- `checks.id` — `bigint generated always as identity`: внутренний, наружу не отдаём, последовательности достаточно.
+
+### Статус: домен, а не enum и не повторённый CHECK
+
+```sql
+CREATE DOMAIN run_status AS text
+    CONSTRAINT run_status_valid CHECK (
+        VALUE IN ('queued', 'running', 'succeeded', 'failed', 'cancelled', 'timed_out')
+    );
+```
+
+- `ENUM`: значения можно добавить, но не удалить и не переименовать без пересоздания типа. `ALTER TYPE ... ADD VALUE` нельзя использовать в той же транзакции, где его добавили, а goose выполняет миграцию в транзакции.
+- `text + CHECK` в каждой таблице: работает, но список статусов дублируется в `runs` и `checks`.
+- Домен: список в одном месте, и его можно поменять: `ALTER DOMAIN ... DROP CONSTRAINT` / `ADD CONSTRAINT`.
+- Домен удаляется в Down **после** таблиц, которые его используют.
+- Список терминальных статусов всё равно повторяется в двух CHECK (`runs` и `checks`). При добавлении статуса менять домен и оба CHECK. Выносить в `IMMUTABLE`-функцию ради двух мест не стал.
+
+### `runs`: колонки
+
+- `commit_sha`, а не `commit`: `COMMIT` — зарезервированное слово SQL, пришлось бы везде писать `"commit"`.
+- `timestamptz`, а не `timestamp`: `timestamptz` хранит момент времени в UTC, `timestamp` — дату и время без пояса, одно значение на разных серверах означает разные моменты.
+- `attempt` и `lease_expires_at` заложены заранее под очередь (день 4) и reaper (неделя 5).
+- `updated_at` обновляет приложение, триггер не делал.
+
+### `runs`: инварианты
+
+```sql
+CONSTRAINT runs_finished_at_iff_terminal CHECK (
+    (status IN ('succeeded', 'failed', 'cancelled', 'timed_out')) = (finished_at IS NOT NULL)
+),
+CONSTRAINT runs_running_has_started_at CHECK (status <> 'running' OR started_at IS NOT NULL),
+CONSTRAINT runs_started_after_created  CHECK (started_at >= created_at),
+CONSTRAINT runs_finished_after_started CHECK (finished_at >= started_at)
+```
+
+- «Тогда и только тогда» — сравнение двух `boolean` через `=`.
+- «A влечёт B» — `NOT A OR B`.
+- **CHECK падает только на `false`.** `NULL` считается прохождением. Поэтому `finished_at >= started_at` не мешает run без `started_at`: сравнение с `NULL` даёт `NULL`.
+- Ограничения названы явно: в ошибке видно, **какое правило** нарушено (`runs_finished_at_iff_terminal`), а не `runs_check1`.
+
+### Индексы
+
+| Индекс | Зачем |
+|---|---|
+| `runs (created_at) WHERE status = 'queued'` | Очередь (день 4). Частичный: только строки в очереди, остаётся маленьким, сколько бы ни накопилось истории. |
+| `runs (lease_expires_at) WHERE status = 'running'` | Reaper (неделя 5). |
+| `runs (repo, commit_sha)` | Поиск по коммиту. **Не уникальный**: повтор — новый run того же коммита. Дубли webhook отсекает `webhook_deliveries`. |
+| `checks UNIQUE (run_id, name)` | Нет двух `lint` в одном run. Заодно индекс по `run_id`. |
+| `webhook_deliveries (run_id)` | Для `ON DELETE SET NULL` и поиска доставок по run. |
+
+- **Postgres не создаёт индекс на FK сам** (в отличие от MySQL). Без него `WHERE run_id = $1` и `ON DELETE CASCADE` сканируют всю таблицу.
+- `UNIQUE (run_id, name)` покрывает запросы по `run_id`: составной индекс работает для любого префикса столбцов. Для `name` в одиночку он не поможет.
+- Частичный индекс используется, только если `WHERE` запроса совпадает с `WHERE` индекса. На пустой таблице планировщик всё равно выбирает `Seq Scan`: прочитать одну страницу дешевле. Проверить, что индекс подходит: `SET enable_seqscan = off; EXPLAIN ...`.
+
+### FK: `CASCADE` или `SET NULL`
+
+- `checks.run_id ... ON DELETE CASCADE`: проверка без run не имеет смысла, удаляется вместе с ним.
+- `webhook_deliveries.run_id ... ON DELETE SET NULL`: запись о доставке — факт «GitHub прислал такое событие». Он остаётся, даже если run удалили. И `run_id` nullable: `ping` и `closed` run не создают.
+- `payload jsonb` в `webhook_deliveries` не храним: полезно для отладки и повторов, но payload GitHub весит десятки KB и может содержать данные, которые хранить не хочется. Понадобится — добавим отдельной миграцией.
+
+### Проверка
+
+`make migrate` → `make migrate-down` → `make migrate` без ошибок.
+
+| Случай | Результат |
+|---|---|
+| `status = 'foo'` / `'QUEUED'` | ✗ `run_status_valid` (регистр важен) |
+| `status = NULL` явно | ✗ not-null на колонке: CHECK домена `NULL` пропускает |
+| `attempt = -1` | ✗ `runs_attempt_non_negative` |
+| `succeeded` без `finished_at` | ✗ `runs_finished_at_iff_terminal` |
+| `running` без `started_at` | ✗ `runs_running_has_started_at` |
+| `started_at` раньше `created_at` | ✗ `runs_started_after_created` |
+| `finished_at` раньше `started_at` | ✗ `runs_finished_after_started` |
+| `id = 'abc'` | ✗ `invalid input syntax for type uuid` (это код `22P02`) |
+| без `id` | ✗ not-null (нет тихого v4) |
+| check для несуществующего run | ✗ FK `checks_run_id_fkey` |
+| второй `lint` в том же run | ✗ `checks_run_id_name_key` |
+| повтор `delivery_id` | ✗ `webhook_deliveries_pkey` |
+| повтор `delivery_id` с `ON CONFLICT DO NOTHING` | ✓ 0 строк, без ошибки: Go-код поймёт, что это дубль |
+| минимальный INSERT | ✓ `status = queued` |
+| `cancelled` + `finished_at` без `started_at` | ✓ `queued → cancelled` допустим |
+| `DELETE FROM runs` | ✓ checks удалены каскадом, у доставок `run_id = NULL` |
+
+### Дыры, которые нашёл тестами
+
+- **Пустые строки.** `repo = ''`, `commit_sha = ''` проходят. Можно `CHECK (repo <> '')` или формат: `commit_sha ~ '^[0-9a-f]{40}$'`.
+- **`timed_out` / `succeeded` без `started_at`** проходят, хотя по жизненному циклу в них попадают только из `running`. Исправляется `status NOT IN ('succeeded', 'timed_out') OR started_at IS NOT NULL`.
+- **`running → queued` (reaper)** оставляет старый `started_at`. Ограничения это допускают. На дне 4 решить: сбрасывать или считать «впервые запущен в».
+
+### Граница: схема или приложение
+
+```sql
+UPDATE runs SET status = 'queued', finished_at = NULL WHERE id = :r1;  -- succeeded → queued: проходит
+UPDATE runs SET status = 'failed' WHERE id = :r1;                      -- succeeded → failed: проходит
+```
+
+**CHECK видит только текущее состояние строки, а не предыдущее.** Поэтому он охраняет *состояния*, а не *переходы*. Запрещённые переходы `succeeded → queued` и `succeeded → failed` база пропускает.
+
+- Можно триггером с `OLD.status`, но стандартный способ — условный UPDATE:
+  ```sql
+  UPDATE runs SET status = 'running', started_at = now()
+  WHERE id = $1 AND status = 'queued';
+  ```
+  0 обновлённых строк — переход недопустим или кто-то успел раньше. Это день 3.
+- Разделение: схема гарантирует, что каждая строка корректна; код (условные UPDATE) гарантирует, что переходы допустимы.
+
+### Грабли
+
+- В zsh `P="psql ..."; $P -c ...` не работает: zsh не разбивает переменную на слова, ищет программу с именем `psql postgres://...`. Нужна функция или массив.
+- В psql удобно задавать UUID переменными: `\set r1 '\'018f...\''`, дальше `:r1`.
+
+### На день 2
+
+- `newID()` → `uuid.NewV7()`. `github.com/google/uuid` уже в `go.sum` (через goose), станет прямой зависимостью.
+- `getRun` сначала парсит ID: мусор → 404, а не 500 из-за `22P02`.
+- Тесты с ID вроде `"abc"` перевести на валидные UUID.
