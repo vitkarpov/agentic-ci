@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/vitkarpov/agentic-ci/internal/api"
 	"github.com/vitkarpov/agentic-ci/internal/config"
 	"github.com/vitkarpov/agentic-ci/internal/run"
@@ -38,7 +40,15 @@ func serve() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	store := run.NewMemoryStore()
+	store, closeStore, err := openStore(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	// Deferred, so it runs after httpSrv.Shutdown: requests still in flight
+	// keep their database until they finish.
+	defer closeStore()
+	logger.Info("store opened", "store", cfg.Store)
+
 	srv := api.NewServer(store, logger, []byte(cfg.WebhookSecret))
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
@@ -65,4 +75,26 @@ func serve() error {
 	}
 	logger.Info("stopped")
 	return nil
+}
+
+// openStore returns the store chosen by cfg.Store and a function that
+// releases it. For Postgres it checks the connection: pgxpool.New only parses
+// the URL and connects lazily, so without Ping a wrong URL or a stopped
+// database would only show up on the first request.
+func openStore(ctx context.Context, cfg config.Config) (run.Store, func(), error) {
+	if cfg.Store != config.StorePostgres {
+		return run.NewMemoryStore(), func() {}, nil
+	}
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create postgres pool: %w", err)
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		pool.Close()
+		return nil, nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	return run.NewPostgresStore(pool), pool.Close, nil
 }

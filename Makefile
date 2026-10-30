@@ -9,7 +9,7 @@ export GOOSE_DRIVER=postgres
 export GOOSE_DBSTRING=$(DATABASE_URL)
 export GOOSE_MIGRATION_DIR=migrations
 
-.PHONY: build test run clean cover lint fmt \
+.PHONY: build test run run-memory clean cover lint fmt \
 	db-up db-down db-reset psql \
 	migrate migrate-down migrate-status migrate-new
 
@@ -23,8 +23,11 @@ test: db-up
 cover: test
 	go tool cover -html=coverage.out
 
-run: build
-	GITHUB_WEBHOOK_SECRET=secret ./$(BIN_DIR)/$(BINARY)
+run: build db-up migrate
+	GITHUB_WEBHOOK_SECRET=secret STORE=postgres DATABASE_URL='$(DATABASE_URL)' ./$(BIN_DIR)/$(BINARY)
+
+run-memory: build
+	GITHUB_WEBHOOK_SECRET=secret STORE=memory ./$(BIN_DIR)/$(BINARY)
 
 lint:
 	golangci-lint run ./...

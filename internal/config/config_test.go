@@ -19,12 +19,14 @@ func TestConfig(t *testing.T) {
 			name: "defaults",
 			env: map[string]string{
 				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
 			},
 			want: config.Config{
 				Addr:            ":8080",
 				LogLevel:        slog.LevelInfo,
 				ShutdownTimeout: 10 * time.Second,
 				WebhookSecret:   "secret",
+				Store:           config.StoreMemory,
 			},
 		},
 		{
@@ -34,13 +36,40 @@ func TestConfig(t *testing.T) {
 				"LOG_LEVEL":             "debug",
 				"SHUTDOWN_TIMEOUT":      "5s",
 				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "postgres",
+				"DATABASE_URL":          "postgres://localhost/db",
 			},
 			want: config.Config{
 				Addr:            ":8081",
 				LogLevel:        slog.LevelDebug,
 				ShutdownTimeout: 5 * time.Second,
 				WebhookSecret:   "secret",
+				Store:           config.StorePostgres,
+				DatabaseURL:     "postgres://localhost/db",
 			},
+		},
+		{
+			name: "no store",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+			},
+			wantErr: true,
+		},
+		{
+			name: "postgres store without database url",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "postgres",
+			},
+			wantErr: true,
+		},
+		{
+			name: "unknown store",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "Postgres",
+			},
+			wantErr: true,
 		},
 		{
 			name: "invalid timeout",
@@ -49,6 +78,7 @@ func TestConfig(t *testing.T) {
 				"LOG_LEVEL":             "debug",
 				"SHUTDOWN_TIMEOUT":      "300",
 				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
 			},
 			want:    config.Config{},
 			wantErr: true,
@@ -58,6 +88,7 @@ func TestConfig(t *testing.T) {
 			env: map[string]string{
 				"SHUTDOWN_TIMEOUT":      "-5s",
 				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
 			},
 			wantErr: true,
 		},
@@ -66,6 +97,7 @@ func TestConfig(t *testing.T) {
 			env: map[string]string{
 				"SHUTDOWN_TIMEOUT":      "0s",
 				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
 			},
 			wantErr: true,
 		},
@@ -76,20 +108,21 @@ func TestConfig(t *testing.T) {
 				"LOG_LEVEL":             "foo",
 				"SHUTDOWN_TIMEOUT":      "5s",
 				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
 			},
 			want:    config.Config{},
 			wantErr: true,
 		},
 		{
 			name:    "no webhook secret",
-			env:     nil,
+			env:     map[string]string{"STORE": "memory"},
 			wantErr: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, k := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "GITHUB_WEBHOOK_SECRET"} {
+			for _, k := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "GITHUB_WEBHOOK_SECRET", "STORE", "DATABASE_URL"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tt.env {

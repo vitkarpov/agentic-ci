@@ -8,12 +8,20 @@ import (
 	"time"
 )
 
+// Stores the service can keep runs in, see Config.Store.
+const (
+	StoreMemory   = "memory"
+	StorePostgres = "postgres"
+)
+
 // Config is the service configuration.
 type Config struct {
 	Addr            string        // HTTP_ADDR, default ":8080"
 	LogLevel        slog.Level    // LOG_LEVEL, default info
 	ShutdownTimeout time.Duration // SHUTDOWN_TIMEOUT, default 10s, must be positive
 	WebhookSecret   string        // GITHUB_WEBHOOK_SECRET, required
+	Store           string        // STORE, StoreMemory or StorePostgres, required
+	DatabaseURL     string        // DATABASE_URL, required if Store is StorePostgres
 }
 
 // Load reads Config from the environment. Unset or empty variables get their
@@ -24,6 +32,8 @@ func Load() (Config, error) {
 		LogLevel:        slog.LevelInfo,
 		ShutdownTimeout: 10 * time.Second,
 		WebhookSecret:   os.Getenv("GITHUB_WEBHOOK_SECRET"),
+		Store:           os.Getenv("STORE"),
+		DatabaseURL:     os.Getenv("DATABASE_URL"),
 	}
 
 	if cfg.WebhookSecret == "" {
@@ -51,6 +61,16 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("SHUTDOWN_TIMEOUT=%q: must be positive", v)
 		}
 		cfg.ShutdownTimeout = d
+	}
+
+	// No default: a deploy that forgets STORE must not silently keep runs
+	// in memory and lose them on restart.
+	if cfg.Store != StoreMemory && cfg.Store != StorePostgres {
+		return Config{}, fmt.Errorf("STORE=%q: want %q or %q", cfg.Store, StoreMemory, StorePostgres)
+	}
+	// The URL holds the password: don't put it into the error.
+	if cfg.Store == StorePostgres && cfg.DatabaseURL == "" {
+		return Config{}, fmt.Errorf("DATABASE_URL is empty, required for STORE=%s", StorePostgres)
 	}
 
 	return cfg, nil
