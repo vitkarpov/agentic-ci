@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -77,6 +78,13 @@ func TestCreateRun(t *testing.T) {
 			}
 			if got.Repo != "acme/app" || got.Commit != "abc" {
 				t.Errorf("Repo, Commit = %q, %q, want %q, %q", got.Repo, got.Commit, "acme/app", "abc")
+			}
+			wantChecks := []run.Check{
+				{Name: "lint", Status: run.StatusQueued},
+				{Name: "test", Status: run.StatusQueued},
+			}
+			if !slices.Equal(got.Checks, wantChecks) {
+				t.Errorf("Checks = %+v, want %+v", got.Checks, wantChecks)
 			}
 		})
 	}

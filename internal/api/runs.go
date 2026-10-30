@@ -12,6 +12,9 @@ import (
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
+// default checks that queueRun fills in. Later it will come from config or the repo
+var defaultChecks = []string{"lint", "test"}
+
 type createRunRequest struct {
 	Repo   string `json:"repo"`
 	Commit string `json:"commit"`
@@ -66,6 +69,9 @@ func (s *Server) queueRun(ctx context.Context, repo string, commit string) (run.
 		Commit:    commit,
 		Status:    run.StatusQueued,
 		CreatedAt: time.Now(),
+	}
+	for _, name := range defaultChecks {
+		rn.Checks = append(rn.Checks, run.Check{Name: name, Status: run.StatusQueued})
 	}
 	created, err := s.store.Create(ctx, rn)
 	if err != nil {

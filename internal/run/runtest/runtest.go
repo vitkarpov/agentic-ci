@@ -3,6 +3,8 @@ package runtest
 
 import (
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -111,6 +113,69 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		}
 	})
 
+	t.Run("no checks", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := newRun(t)
+		r.Checks = nil
+		want := r
+		want.Checks = []run.Check{}
+
+		created, err := s.Create(t.Context(), r)
+		if err != nil {
+			t.Fatalf("Create(%+v) error = %v", r, err)
+		}
+		assertSameRun(t, "Create", created, want)
+
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		assertSameRun(t, "GetByID", got, want)
+	})
+
+	t.Run("duplicate check stores nothing", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := newRun(t)
+		// The run row is written first: only a rollback removes it again.
+		r.Checks = append(r.Checks, run.Check{Name: "lint", Status: run.StatusQueued})
+
+		if _, err := s.Create(t.Context(), r); !errors.Is(err, run.ErrDuplicateCheck) {
+			t.Fatalf("Create(%+v) error = %v, want %v", r, err, run.ErrDuplicateCheck)
+		}
+		if _, err := s.GetByID(t.Context(), r.ID); !errors.Is(err, run.ErrNotFound) {
+			t.Fatalf("GetByID(%q) after failed Create: error = %v, want %v", r.ID, err, run.ErrNotFound)
+		}
+	})
+
+	t.Run("caller can't change stored checks", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := newRun(t)
+		want := r
+		want.Checks = slices.Clone(r.Checks)
+
+		created, err := s.Create(t.Context(), r)
+		if err != nil {
+			t.Fatalf("Create(%+v) error = %v", r, err)
+		}
+		r.Checks[0].Name = "changed via argument"
+		created.Checks[0].Name = "changed via Create result"
+
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		got.Checks[0].Name = "changed via GetByID result"
+
+		got, err = s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		assertSameRun(t, "GetByID", got, want)
+	})
+
 	t.Run("get missing", func(t *testing.T) {
 		t.Parallel()
 		s := newStore(t)
@@ -161,8 +226,9 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 	})
 }
 
-// newRun returns a queued run with a fresh UUIDv7 and a CreatedAt that
-// survives storage unchanged (microseconds, UTC).
+// newRun returns a queued run with a fresh UUIDv7, two queued checks and a
+// CreatedAt that survives storage unchanged (microseconds, UTC). The checks
+// are listed out of alphabetical order, so a store that sorts them fails.
 func newRun(t *testing.T) run.Run {
 	t.Helper()
 	return run.Run{
@@ -171,19 +237,33 @@ func newRun(t *testing.T) run.Run {
 		Commit:    "abc",
 		Status:    run.StatusQueued,
 		CreatedAt: time.Date(2026, 10, 27, 12, 0, 0, 123456000, time.UTC),
+		Checks: []run.Check{
+			{Name: "test", Status: run.StatusQueued},
+			{Name: "lint", Status: run.StatusQueued},
+		},
 	}
 }
 
 // assertSameRun compares runs field by field. CreatedAt must be the same
-// instant and in UTC: time.Time == compares the representation, not the instant.
+// instant and in UTC: time.Time == compares the representation, not the
+// instant. Checks must be non-nil: nil is JSON null, not [].
 func assertSameRun(t *testing.T, op string, got, want run.Run) {
 	t.Helper()
 
 	if !got.CreatedAt.Equal(want.CreatedAt) || got.CreatedAt.Location() != time.UTC {
 		t.Errorf("%s: CreatedAt = %v, want %v", op, got.CreatedAt, want.CreatedAt)
 	}
+	if got.Checks == nil {
+		t.Errorf("%s: Checks = nil, want non-nil", op)
+	}
+	if !slices.Equal(got.Checks, want.Checks) {
+		t.Errorf("%s: Checks = %+v, want %+v", op, got.Checks, want.Checks)
+	}
+	// Both compared above. Zeroed, the rest is safe for DeepEqual, which
+	// would compare time.Time by representation.
 	got.CreatedAt, want.CreatedAt = time.Time{}, time.Time{}
-	if got != want {
+	got.Checks, want.Checks = nil, nil
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("%s: run = %+v, want %+v", op, got, want)
 	}
 }

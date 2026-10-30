@@ -29,9 +29,18 @@ func (s *MemoryStore) Create(_ context.Context, r Run) (Run, error) {
 	if err != nil {
 		return Run{}, fmt.Errorf("%w %q: %w", ErrInvalidID, r.ID, err)
 	}
+	seen := make(map[string]bool, len(r.Checks))
+	for _, c := range r.Checks {
+		if seen[c.Name] {
+			return Run{}, fmt.Errorf("%w: %q", ErrDuplicateCheck, c.Name)
+		}
+		seen[c.Name] = true
+	}
 	// Same as Postgres: canonical uuid text, timestamptz has microseconds.
 	r.ID = id.String()
 	r.CreatedAt = r.CreatedAt.Truncate(time.Microsecond).UTC()
+	// Own copy: the caller's slice shares its backing array with r.Checks.
+	r.Checks = cloneChecks(r.Checks)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -40,6 +49,7 @@ func (s *MemoryStore) Create(_ context.Context, r Run) (Run, error) {
 		return Run{}, fmt.Errorf("%w: %s", ErrAlreadyExists, r.ID)
 	}
 	s.runs[r.ID] = r
+	r.Checks = cloneChecks(r.Checks)
 	return r, nil
 }
 
@@ -57,5 +67,12 @@ func (s *MemoryStore) GetByID(_ context.Context, id string) (Run, error) {
 	if !ok {
 		return Run{}, ErrNotFound
 	}
+	v.Checks = cloneChecks(v.Checks)
 	return v, nil
+}
+
+// cloneChecks returns a copy of checks that is never nil, unlike
+// slices.Clone(nil). A nil slice is JSON null, an empty one is [].
+func cloneChecks(checks []Check) []Check {
+	return append([]Check{}, checks...)
 }
