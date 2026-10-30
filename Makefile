@@ -17,7 +17,7 @@ build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
 
 test:
-	go test -race -coverprofile=coverage.out ./...
+	DATABASE_URL=$(DATABASE_URL) go test -race -count=1 -coverprofile=coverage.out ./...
 	go tool cover -func=coverage.out
 
 cover: test
