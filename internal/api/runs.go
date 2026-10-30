@@ -2,14 +2,13 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
@@ -32,7 +31,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 
 	rn, err := s.queueRun(r.Context(), req.Repo, req.Commit)
 	if err != nil {
-		s.logger.Error("save run", "err", err)
+		s.logger.Error("create run", "err", err)
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
@@ -57,9 +56,7 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func newID() string {
-	b := make([]byte, 8)
-	rand.Read(b)
-	return hex.EncodeToString(b)
+	return uuid.Must(uuid.NewV7()).String()
 }
 
 func (s *Server) queueRun(ctx context.Context, repo string, commit string) (run.Run, error) {
@@ -68,10 +65,11 @@ func (s *Server) queueRun(ctx context.Context, repo string, commit string) (run.
 		Repo:      repo,
 		Commit:    commit,
 		Status:    run.StatusQueued,
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: time.Now(),
 	}
-	if err := s.store.Save(ctx, rn); err != nil {
-		return run.Run{}, fmt.Errorf("save run %s: %w", rn.ID, err)
+	created, err := s.store.Create(ctx, rn)
+	if err != nil {
+		return run.Run{}, fmt.Errorf("create run %s: %w", rn.ID, err)
 	}
-	return rn, nil
+	return created, nil
 }

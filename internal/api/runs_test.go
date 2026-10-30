@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/vitkarpov/agentic-ci/internal/api"
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
@@ -67,8 +69,8 @@ func TestCreateRun(t *testing.T) {
 			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
 				t.Fatalf("decode response: %v", err)
 			}
-			if got.ID == "" {
-				t.Errorf("ID is empty, want generated id")
+			if id, err := uuid.Parse(got.ID); err != nil || id.Version() != 7 {
+				t.Errorf("ID = %q, want generated UUIDv7", got.ID)
 			}
 			if got.Status != run.StatusQueued {
 				t.Errorf("Status = %q, want %q", got.Status, run.StatusQueued)
@@ -83,14 +85,14 @@ func TestCreateRun(t *testing.T) {
 func TestGetRun(t *testing.T) {
 	store := run.NewMemoryStore()
 	existing := run.Run{
-		ID:        "abc",
+		ID:        "019a3b2c-4d5e-7f80-9a1b-2c3d4e5f6a7b",
 		Repo:      "acme/app",
 		Commit:    "123",
 		Status:    run.StatusQueued,
 		CreatedAt: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC),
 	}
-	if err := store.Save(t.Context(), existing); err != nil {
-		t.Fatalf("Save(%+v) error = %v", existing, err)
+	if _, err := store.Create(t.Context(), existing); err != nil {
+		t.Fatalf("Create(%+v) error = %v", existing, err)
 	}
 
 	tests := []struct {
@@ -100,12 +102,17 @@ func TestGetRun(t *testing.T) {
 	}{
 		{
 			name:       "existing run",
-			id:         "abc",
+			id:         existing.ID,
 			wantStatus: http.StatusOK,
 		},
 		{
 			name:       "missing run",
-			id:         "none",
+			id:         "019a3b2c-4d5e-7f80-9a1b-000000000000",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "malformed id",
+			id:         "abc",
 			wantStatus: http.StatusNotFound,
 		},
 	}

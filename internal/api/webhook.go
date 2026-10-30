@@ -85,7 +85,7 @@ func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 
 	rn, err := s.queueRun(r.Context(), req.Repository.FullName, req.PullRequest.Head.SHA)
 	if err != nil {
-		logger.Error("save run", "err", err)
+		logger.Error("create run", "err", err)
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}

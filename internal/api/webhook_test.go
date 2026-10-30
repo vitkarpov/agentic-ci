@@ -26,16 +26,16 @@ func prEvent(action, repo, sha string) string {
 		action, sha, repo)
 }
 
-// countingStore wraps a Store and counts Save calls, so tests can check
-// that rejected requests didn't save anything.
+// countingStore wraps a Store and counts Create calls, so tests can check
+// that rejected requests didn't create anything.
 type countingStore struct {
 	run.Store
-	saves int
+	creates int
 }
 
-func (s *countingStore) Save(ctx context.Context, r run.Run) error {
-	s.saves++
-	return s.Store.Save(ctx, r)
+func (s *countingStore) Create(ctx context.Context, r run.Run) (run.Run, error) {
+	s.creates++
+	return s.Store.Create(ctx, r)
 }
 
 func TestGitHubHook(t *testing.T) {
@@ -169,8 +169,8 @@ func TestGitHubHook(t *testing.T) {
 					tt.event, rec.Code, tt.wantStatus, rec.Body)
 			}
 			if tt.wantStatus != http.StatusCreated {
-				if store.saves != 0 {
-					t.Errorf("store.Save called %d times, want 0", store.saves)
+				if store.creates != 0 {
+					t.Errorf("store.Create called %d times, want 0", store.creates)
 				}
 				if tt.wantStatus >= http.StatusBadRequest {
 					assertErrorBody(t, rec)
