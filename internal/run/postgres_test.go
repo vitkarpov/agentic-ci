@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/vitkarpov/agentic-ci/internal/run"
 	"github.com/vitkarpov/agentic-ci/internal/run/runtest"
 )
@@ -16,8 +17,11 @@ func TestPostgresStore(t *testing.T) {
 	}
 	pool, err := pgxpool.New(t.Context(), url)
 	if err != nil {
-		t.Fatalf("DB is unreachable: %s", err)
+		t.Fatalf("Cannot create pool: %s", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(t.Context()); err != nil {
+		t.Fatalf("ping %s: %v", url, err)
 	}
 	runtest.TestStore(t, func(*testing.T) run.Store { return run.NewPostgresStore(pool) })
-	t.Cleanup(pool.Close)
 }
