@@ -16,15 +16,64 @@ var _ Store = (*MemoryStore)(nil)
 type MemoryStore struct {
 	mu   sync.RWMutex
 	runs map[string]Run
+	// deliveries maps a delivery ID to the ID of the run it created.
+	deliveries map[string]string
 }
 
 // NewMemoryStore returns an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{runs: make(map[string]Run)}
+	return &MemoryStore{
+		runs:       make(map[string]Run),
+		deliveries: make(map[string]string),
+	}
 }
 
 // Create stores a new run, see Store.Create.
 func (s *MemoryStore) Create(_ context.Context, r Run) (Run, error) {
+	r, err := prepare(r)
+	if err != nil {
+		return Run{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.insertLocked(r)
+}
+
+// CreateFromDelivery creates the run for a delivery at most once, see
+// Store.CreateFromDelivery.
+func (s *MemoryStore) CreateFromDelivery(_ context.Context, d Delivery, r Run) (Run, bool, error) {
+	if d.ID == "" {
+		return Run{}, false, fmt.Errorf("%w: empty id", ErrInvalidDelivery)
+	}
+	// Validate before taking the lock and before the delivery is recorded:
+	// a run that can't be stored must not claim the delivery.
+	r, err := prepare(r)
+	if err != nil {
+		return Run{}, false, err
+	}
+
+	// The lookup and the insert under one lock: two calls with the same
+	// delivery can't both miss it. Postgres gets this from the primary key.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if runID, ok := s.deliveries[d.ID]; ok {
+		existing := s.runs[runID]
+		existing.Checks = cloneChecks(existing.Checks)
+		return existing, false, nil
+	}
+	created, err := s.insertLocked(r)
+	if err != nil {
+		return Run{}, false, err
+	}
+	s.deliveries[d.ID] = created.ID
+	return created, true, nil
+}
+
+// prepare validates r and converts it to the form Postgres would store:
+// canonical uuid text, microseconds in UTC and its own copy of Checks.
+func prepare(r Run) (Run, error) {
 	id, err := uuid.Parse(r.ID)
 	if err != nil {
 		return Run{}, fmt.Errorf("%w %q: %w", ErrInvalidID, r.ID, err)
@@ -36,15 +85,16 @@ func (s *MemoryStore) Create(_ context.Context, r Run) (Run, error) {
 		}
 		seen[c.Name] = true
 	}
-	// Same as Postgres: canonical uuid text, timestamptz has microseconds.
 	r.ID = id.String()
 	r.CreatedAt = r.CreatedAt.Truncate(time.Microsecond).UTC()
 	// Own copy: the caller's slice shares its backing array with r.Checks.
 	r.Checks = cloneChecks(r.Checks)
+	return r, nil
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+// insertLocked stores a prepared run and returns a copy the caller may
+// change. s.mu must be held for writing.
+func (s *MemoryStore) insertLocked(r Run) (Run, error) {
 	if _, ok := s.runs[r.ID]; ok {
 		return Run{}, fmt.Errorf("%w: %s", ErrAlreadyExists, r.ID)
 	}
