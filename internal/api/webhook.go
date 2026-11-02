@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
 type pullRequestEvent struct {
@@ -45,7 +47,8 @@ const maxGitHubBodySize int64 = 25 << 20
 
 func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 	event := r.Header.Get("X-GitHub-Event")
-	logger := s.logger.With("delivery", r.Header.Get("X-GitHub-Delivery"), "event", event)
+	delivery := r.Header.Get("X-GitHub-Delivery")
+	logger := s.logger.With("delivery", delivery, "event", event)
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxGitHubBodySize)
 	body, err := io.ReadAll(r.Body)
@@ -82,11 +85,26 @@ func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "invalid commit or repo")
 		return
 	}
+	// The deduplication key: GitHub reuses it when it redelivers. Without
+	// it a redelivery would queue a second run.
+	if delivery == "" {
+		s.writeError(w, http.StatusBadRequest, "missing X-GitHub-Delivery header")
+		return
+	}
 
-	rn, err := s.queueRun(r.Context(), req.Repository.FullName, req.PullRequest.Head.SHA)
+	d := run.Delivery{ID: delivery, Event: event, Action: req.Action}
+	queued := newQueuedRun(req.Repository.FullName, req.PullRequest.Head.SHA)
+	rn, created, err := s.store.CreateFromDelivery(r.Context(), d, queued)
 	if err != nil {
-		logger.Error("create run", "err", err)
+		logger.Error("create run", "err", err, "run_id", queued.ID)
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	if !created {
+		// Same body as the first time: the redelivery is answered as if
+		// it were the original request, only the status says it's not new.
+		logger.Info("duplicate delivery, run already queued", "run_id", rn.ID)
+		s.writeJSON(w, http.StatusOK, rn)
 		return
 	}
 	logger.Info("run queued from webhook", "repo", rn.Repo, "sha", rn.Commit, "run_id", rn.ID)

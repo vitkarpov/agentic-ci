@@ -12,7 +12,7 @@ import (
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
-// default checks that queueRun fills in. Later it will come from config or the repo
+// default checks that newQueuedRun fills in. Later it will come from config or the repo
 var defaultChecks = []string{"lint", "test"}
 
 type createRunRequest struct {
@@ -62,7 +62,9 @@ func newID() string {
 	return uuid.Must(uuid.NewV7()).String()
 }
 
-func (s *Server) queueRun(ctx context.Context, repo string, commit string) (run.Run, error) {
+// newQueuedRun returns a queued run of commit with a fresh ID and the
+// default checks, ready to be stored.
+func newQueuedRun(repo, commit string) run.Run {
 	rn := run.Run{
 		ID:        newID(),
 		Repo:      repo,
@@ -73,6 +75,11 @@ func (s *Server) queueRun(ctx context.Context, repo string, commit string) (run.
 	for _, name := range defaultChecks {
 		rn.Checks = append(rn.Checks, run.Check{Name: name, Status: run.StatusQueued})
 	}
+	return rn
+}
+
+func (s *Server) queueRun(ctx context.Context, repo string, commit string) (run.Run, error) {
+	rn := newQueuedRun(repo, commit)
 	created, err := s.store.Create(ctx, rn)
 	if err != nil {
 		return run.Run{}, fmt.Errorf("create run %s: %w", rn.ID, err)
