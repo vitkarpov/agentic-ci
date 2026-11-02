@@ -3,6 +3,7 @@ package runtest
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -224,6 +225,161 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 			assertSameRun(t, "after Wait: GetByID", got, r)
 		}
 	})
+
+	t.Run("new delivery creates run", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		d, r := newDelivery(), newRun(t)
+
+		created, ok, err := s.CreateFromDelivery(t.Context(), d, r)
+		if err != nil || !ok {
+			t.Fatalf("CreateFromDelivery(%+v) = %v, %v, want true, nil", d, ok, err)
+		}
+		assertSameRun(t, "CreateFromDelivery", created, r)
+
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		assertSameRun(t, "GetByID", got, r)
+	})
+
+	t.Run("seen delivery returns first run", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		d, first := newDelivery(), newRun(t)
+
+		if _, ok, err := s.CreateFromDelivery(t.Context(), d, first); err != nil || !ok {
+			t.Fatalf("first CreateFromDelivery(%+v) = %v, %v, want true, nil", d, ok, err)
+		}
+		// A different run, as if the handler built it again on redelivery.
+		second := newRun(t)
+		second.Commit = "def"
+		got, ok, err := s.CreateFromDelivery(t.Context(), d, second)
+		if err != nil || ok {
+			t.Fatalf("second CreateFromDelivery(%+v) = %v, %v, want false, nil", d, ok, err)
+		}
+		assertSameRun(t, "second CreateFromDelivery", got, first)
+
+		if _, err := s.GetByID(t.Context(), second.ID); !errors.Is(err, run.ErrNotFound) {
+			t.Fatalf("GetByID(%q) of ignored run: error = %v, want %v", second.ID, err, run.ErrNotFound)
+		}
+	})
+
+	t.Run("empty delivery id", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		d, r := newDelivery(), newRun(t)
+		d.ID = ""
+
+		if _, _, err := s.CreateFromDelivery(t.Context(), d, r); !errors.Is(err, run.ErrInvalidDelivery) {
+			t.Fatalf("CreateFromDelivery(%+v) error = %v, want %v", d, err, run.ErrInvalidDelivery)
+		}
+		if _, err := s.GetByID(t.Context(), r.ID); !errors.Is(err, run.ErrNotFound) {
+			t.Fatalf("GetByID(%q) after failed CreateFromDelivery: error = %v, want %v", r.ID, err, run.ErrNotFound)
+		}
+	})
+
+	t.Run("failed create doesn't claim delivery", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+
+		for _, tc := range []struct {
+			name    string
+			corrupt func(*run.Run)
+			wantErr error
+		}{
+			{"invalid id", func(r *run.Run) { r.ID = "abc" }, run.ErrInvalidID},
+			{"duplicate check", func(r *run.Run) {
+				r.Checks = append(r.Checks, run.Check{Name: "lint", Status: run.StatusQueued})
+			}, run.ErrDuplicateCheck},
+		} {
+			d, bad := newDelivery(), newRun(t)
+			tc.corrupt(&bad)
+			if _, _, err := s.CreateFromDelivery(t.Context(), d, bad); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s: CreateFromDelivery(%+v) error = %v, want %v", tc.name, d, err, tc.wantErr)
+			}
+
+			// The delivery must be free again: the claim was rolled back.
+			r := newRun(t)
+			created, ok, err := s.CreateFromDelivery(t.Context(), d, r)
+			if err != nil || !ok {
+				t.Fatalf("%s: retry CreateFromDelivery(%+v) = %v, %v, want true, nil", tc.name, d, ok, err)
+			}
+			assertSameRun(t, tc.name+": retry CreateFromDelivery", created, r)
+		}
+	})
+
+	t.Run("concurrent deliveries create one run", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		d := newDelivery()
+
+		// More calls than pool connections. Postgres makes the losers wait
+		// on the winner's uncommitted delivery row; once it commits, they
+		// must see it and return its run instead of creating their own.
+		const n = 20
+		type result struct {
+			r       run.Run
+			created bool
+		}
+		attempts := make([]run.Run, n)
+		results := make([]result, n)
+		for i := range attempts {
+			attempts[i] = newRun(t)
+		}
+
+		var wg sync.WaitGroup
+		for i, r := range attempts {
+			wg.Go(func() {
+				got, ok, err := s.CreateFromDelivery(t.Context(), d, r)
+				if err != nil {
+					t.Errorf("CreateFromDelivery(%+v, %q) error = %v", d, r.ID, err)
+					return
+				}
+				results[i] = result{got, ok}
+			})
+		}
+		wg.Wait()
+		if t.Failed() {
+			t.FailNow()
+		}
+
+		winner := -1
+		for i, res := range results {
+			if !res.created {
+				continue
+			}
+			if winner != -1 {
+				t.Fatalf("calls %d and %d both created a run", winner, i)
+			}
+			winner = i
+		}
+		if winner == -1 {
+			t.Fatalf("no call created a run")
+		}
+
+		want := attempts[winner]
+		for i, res := range results {
+			assertSameRun(t, fmt.Sprintf("call %d", i), res.r, want)
+			if i == winner {
+				continue
+			}
+			if _, err := s.GetByID(t.Context(), attempts[i].ID); !errors.Is(err, run.ErrNotFound) {
+				t.Errorf("GetByID(%q) of losing call %d: error = %v, want %v", attempts[i].ID, i, err, run.ErrNotFound)
+			}
+		}
+	})
+}
+
+// newDelivery returns a pull_request delivery with a fresh ID, so stores
+// shared between parallel subtests never see each other's deliveries.
+func newDelivery() run.Delivery {
+	return run.Delivery{
+		ID:     uuid.NewString(),
+		Event:  "pull_request",
+		Action: "opened",
+	}
 }
 
 // newRun returns a queued run with a fresh UUIDv7, two queued checks and a
