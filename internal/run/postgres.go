@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -67,43 +68,131 @@ func (s *PostgresStore) Create(ctx context.Context, r Run) (Run, error) {
 		return Run{}, fmt.Errorf("%w %q: %w", ErrInvalidID, r.ID, err)
 	}
 
+	// BeginFunc commits if the function returns nil and rolls back on an
+	// error or panic. Every query inside must go through tx: s.pool would
+	// take another connection, outside the transaction.
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return insertRun(ctx, tx, id, &r)
+	})
+	if err != nil {
+		return Run{}, createError(id, err)
+	}
+	return created(r), nil
+}
+
+// CreateFromDelivery creates the run for a delivery at most once, see
+// Store.CreateFromDelivery.
+//
+// The delivery's primary key does the deduplication. The delivery row is
+// claimed first, in the same transaction as the run: a concurrent call with
+// the same ID blocks on that row until this transaction ends. On commit its
+// INSERT conflicts and it reads our run; on rollback its INSERT goes through
+// and it creates the run itself. That's also why a failed create doesn't
+// keep the delivery claimed.
+func (s *PostgresStore) CreateFromDelivery(ctx context.Context, d Delivery, r Run) (Run, bool, error) {
+	if d.ID == "" {
+		return Run{}, false, fmt.Errorf("%w: empty id", ErrInvalidDelivery)
+	}
+	id, err := uuid.Parse(r.ID)
+	if err != nil {
+		return Run{}, false, fmt.Errorf("%w %q: %w", ErrInvalidID, r.ID, err)
+	}
+
+	const qClaim = `
+    INSERT INTO webhook_deliveries (delivery_id, event, action)
+    VALUES ($1, $2, $3)
+    ON CONFLICT (delivery_id) DO NOTHING
+    RETURNING delivery_id`
+	// run_id is set after the run exists: the FK is checked per statement.
+	const qLink = "UPDATE webhook_deliveries SET run_id = $2 WHERE delivery_id = $1"
+	// A new statement, so in READ COMMITTED it sees the row the other
+	// transaction committed while our INSERT waited.
+	const qSeen = "SELECT run_id FROM webhook_deliveries WHERE delivery_id = $1"
+
+	// NULL for events without an action, as the column allows.
+	action := pgtype.Text{String: d.Action, Valid: d.Action != ""}
+	var seenRunID *uuid.UUID
+	isNew := false
+
+	// Every query through tx, see Create.
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var claimed string
+		err := tx.QueryRow(ctx, qClaim, d.ID, d.Event, action).Scan(&claimed)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// DO NOTHING returns no row: the delivery is already stored.
+			return tx.QueryRow(ctx, qSeen, d.ID).Scan(&seenRunID)
+		}
+		if err != nil {
+			return err
+		}
+		if err := insertRun(ctx, tx, id, &r); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, qLink, d.ID, id); err != nil {
+			return err
+		}
+		isNew = true
+		return nil
+	})
+	if err != nil {
+		return Run{}, false, createError(id, err)
+	}
+	if isNew {
+		return created(r), true, nil
+	}
+
+	// run_id is NULL if the run was deleted (ON DELETE SET NULL).
+	if seenRunID == nil {
+		return Run{}, false, fmt.Errorf("delivery %s: its run was deleted: %w", d.ID, ErrNotFound)
+	}
+	// Committed before our SELECT saw it, so a plain read finds it.
+	existing, err := s.GetByID(ctx, seenRunID.String())
+	if err != nil {
+		return Run{}, false, fmt.Errorf("delivery %s: %w", d.ID, err)
+	}
+	return existing, false, nil
+}
+
+// insertRun inserts r and its checks in tx and sets r.ID and r.CreatedAt to
+// the stored values.
+func insertRun(ctx context.Context, tx pgx.Tx, id uuid.UUID, r *Run) error {
 	const qRun = `
     INSERT INTO runs (id, repo, commit_sha, status, created_at)
     VALUES ($1, $2, $3, $4, $5)
     RETURNING id, created_at`
 	const qCheck = "INSERT INTO checks (run_id, name, status) VALUES ($1, $2, $3)"
 
-	// BeginFunc commits if the function returns nil and rolls back on an
-	// error or panic. Every query inside must go through tx: s.pool would
-	// take another connection, outside the transaction.
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, qRun, id, r.Repo, r.Commit, r.Status, r.CreatedAt).Scan(&r.ID, &r.CreatedAt)
-		if err != nil {
+	err := tx.QueryRow(ctx, qRun, id, r.Repo, r.Commit, r.Status, r.CreatedAt).Scan(&r.ID, &r.CreatedAt)
+	if err != nil {
+		return err
+	}
+	// One round trip per check. Fine for a handful; pgx.Batch if not.
+	for _, c := range r.Checks {
+		if _, err := tx.Exec(ctx, qCheck, id, c.Name, c.Status); err != nil {
 			return err
 		}
-		// One round trip per check. Fine for a handful; pgx.Batch if not.
-		for _, c := range r.Checks {
-			if _, err := tx.Exec(ctx, qCheck, id, c.Name, c.Status); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
+}
+
+// createError maps unique violations from insertRun to the Store errors.
+func createError(id uuid.UUID, err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		switch pgErr.ConstraintName {
 		case "runs_pkey":
-			return Run{}, fmt.Errorf("%w: %s", ErrAlreadyExists, id)
+			return fmt.Errorf("%w: %s", ErrAlreadyExists, id)
 		case "checks_run_id_name_key":
-			return Run{}, fmt.Errorf("%w: %s", ErrDuplicateCheck, pgErr.Detail)
+			return fmt.Errorf("%w: %s", ErrDuplicateCheck, pgErr.Detail)
 		}
 	}
-	if err != nil {
-		return Run{}, fmt.Errorf("create run %s: %w", id, err)
-	}
+	return fmt.Errorf("create run %s: %w", id, err)
+}
 
+// created returns r as Create hands it out: UTC, Checks never nil and not
+// the caller's backing array.
+func created(r Run) Run {
 	r.CreatedAt = r.CreatedAt.UTC()
-	// Never nil, and not the caller's backing array.
 	r.Checks = append([]Check{}, r.Checks...)
-	return r, nil
+	return r
 }

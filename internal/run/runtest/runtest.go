@@ -345,24 +345,20 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 			t.FailNow()
 		}
 
-		winner := -1
+		var winners []int
 		for i, res := range results {
-			if !res.created {
-				continue
+			if res.created {
+				winners = append(winners, i)
 			}
-			if winner != -1 {
-				t.Fatalf("calls %d and %d both created a run", winner, i)
-			}
-			winner = i
 		}
-		if winner == -1 {
-			t.Fatalf("no call created a run")
+		if len(winners) != 1 {
+			t.Fatalf("calls %v created a run, want exactly one", winners)
 		}
 
-		want := attempts[winner]
+		want := attempts[winners[0]]
 		for i, res := range results {
 			assertSameRun(t, fmt.Sprintf("call %d", i), res.r, want)
-			if i == winner {
+			if i == winners[0] {
 				continue
 			}
 			if _, err := s.GetByID(t.Context(), attempts[i].ID); !errors.Is(err, run.ErrNotFound) {
