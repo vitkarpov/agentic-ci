@@ -4,14 +4,51 @@ package run
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
 // Status is the state of a run.
 type Status string
 
-// StatusQueued means the run is waiting to be picked up.
-const StatusQueued Status = "queued"
+// Statuses of a run, see docs/run-lifecycle.md.
+const (
+	// StatusQueued means the run is waiting to be picked up.
+	StatusQueued Status = "queued"
+	// StatusRunning means a worker holds the run and runs its checks.
+	StatusRunning Status = "running"
+	// StatusSucceeded means all checks passed. Terminal.
+	StatusSucceeded Status = "succeeded"
+	// StatusFailed means a check failed or the run couldn't start. Terminal.
+	StatusFailed Status = "failed"
+	// StatusCancelled means the run is no longer needed. Terminal.
+	StatusCancelled Status = "cancelled"
+	// StatusTimedOut means the run hit its deadline or ran out of attempts.
+	// Terminal.
+	StatusTimedOut Status = "timed_out"
+)
+
+// transitions is the lifecycle graph from docs/run-lifecycle.md. Terminal
+// statuses have no way out: a retry is a new run.
+var transitions = map[Status][]Status{
+	StatusQueued:  {StatusRunning, StatusCancelled, StatusFailed},
+	StatusRunning: {StatusSucceeded, StatusFailed, StatusCancelled, StatusTimedOut, StatusQueued},
+}
+
+// CanTransition reports whether the lifecycle allows a run to go from one
+// status to another. Unknown statuses can't go anywhere.
+func CanTransition(from, to Status) bool {
+	return slices.Contains(transitions[from], to)
+}
+
+// Terminal reports whether s is a final status that a run never leaves.
+func (s Status) Terminal() bool {
+	switch s {
+	case StatusSucceeded, StatusFailed, StatusCancelled, StatusTimedOut:
+		return true
+	}
+	return false
+}
 
 // Check is one step of a run, e.g. lint or test.
 type Check struct {
@@ -53,6 +90,12 @@ var (
 	// ErrInvalidDelivery is returned by Store.CreateFromDelivery when the
 	// delivery ID is empty: without it a delivery can't be deduplicated.
 	ErrInvalidDelivery = errors.New("invalid delivery")
+	// ErrInvalidTransition is returned by Store.Transition when the
+	// lifecycle has no edge between the two statuses.
+	ErrInvalidTransition = errors.New("invalid status transition")
+	// ErrStatusConflict is returned by Store.Transition when the run isn't
+	// in the expected status: someone else moved it first.
+	ErrStatusConflict = errors.New("run status conflict")
 )
 
 // Store saves runs and looks them up by ID. Run IDs are UUIDs, stored and
@@ -82,4 +125,15 @@ type Store interface {
 	// Concurrent calls with the same delivery ID create exactly one run; all
 	// of them return it. It returns ErrInvalidDelivery if d.ID is empty.
 	CreateFromDelivery(ctx context.Context, d Delivery, r Run) (Run, bool, error)
+
+	// Transition moves the run with the given ID from status from to status
+	// to, if it's still in from. It's a compare-and-swap: of concurrent
+	// calls with the same from, exactly one succeeds and the others get
+	// ErrStatusConflict.
+	//
+	// It returns ErrInvalidTransition if CanTransition(from, to) is false,
+	// without looking at the run, ErrNotFound if there is no such run and
+	// ErrStatusConflict if the run is in a status other than from. On error
+	// the run is unchanged.
+	Transition(ctx context.Context, id string, from, to Status) error
 }

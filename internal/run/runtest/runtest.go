@@ -366,6 +366,151 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 			}
 		}
 	})
+
+	t.Run("transitions along every edge", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+
+		// Every edge of the lifecycle at least once. In Postgres each one
+		// must also satisfy the timestamp CHECKs on runs.
+		for _, path := range [][]run.Status{
+			{run.StatusQueued, run.StatusRunning, run.StatusSucceeded},
+			{run.StatusQueued, run.StatusRunning, run.StatusFailed},
+			{run.StatusQueued, run.StatusRunning, run.StatusCancelled},
+			{run.StatusQueued, run.StatusRunning, run.StatusTimedOut},
+			{run.StatusQueued, run.StatusRunning, run.StatusQueued, run.StatusRunning, run.StatusSucceeded},
+			{run.StatusQueued, run.StatusCancelled},
+			{run.StatusQueued, run.StatusFailed},
+		} {
+			r := mustCreate(t, s)
+			for i := 1; i < len(path); i++ {
+				from, to := path[i-1], path[i]
+				if err := s.Transition(t.Context(), r.ID, from, to); err != nil {
+					t.Fatalf("path %v: Transition(%s -> %s) error = %v", path, from, to, err)
+				}
+				assertStatus(t, s, r.ID, to)
+			}
+		}
+	})
+
+	t.Run("invalid transition", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustCreate(t, s)
+
+		for _, tc := range []struct{ from, to run.Status }{
+			{run.StatusQueued, run.StatusSucceeded}, // skips running
+			{run.StatusQueued, run.StatusQueued},    // not an edge
+			{run.StatusSucceeded, run.StatusQueued}, // out of terminal
+			{run.StatusQueued, "bogus"},
+		} {
+			err := s.Transition(t.Context(), r.ID, tc.from, tc.to)
+			if !errors.Is(err, run.ErrInvalidTransition) {
+				t.Errorf("Transition(%s -> %s) error = %v, want %v", tc.from, tc.to, err, run.ErrInvalidTransition)
+			}
+		}
+		assertStatus(t, s, r.ID, run.StatusQueued)
+
+		// Checked before the lookup: a missing run doesn't hide the bug.
+		missing := uuid.Must(uuid.NewV7()).String()
+		err := s.Transition(t.Context(), missing, run.StatusQueued, run.StatusSucceeded)
+		if !errors.Is(err, run.ErrInvalidTransition) {
+			t.Errorf("Transition(%q, queued -> succeeded) error = %v, want %v", missing, err, run.ErrInvalidTransition)
+		}
+	})
+
+	t.Run("transition from stale status", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustCreate(t, s)
+
+		// A valid edge, but the run is queued, not running.
+		err := s.Transition(t.Context(), r.ID, run.StatusRunning, run.StatusSucceeded)
+		if !errors.Is(err, run.ErrStatusConflict) {
+			t.Fatalf("Transition(running -> succeeded) of a queued run: error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		assertStatus(t, s, r.ID, run.StatusQueued)
+
+		// The same call twice: the second one is stale.
+		if err := s.Transition(t.Context(), r.ID, run.StatusQueued, run.StatusCancelled); err != nil {
+			t.Fatalf("Transition(queued -> cancelled) error = %v", err)
+		}
+		err = s.Transition(t.Context(), r.ID, run.StatusQueued, run.StatusCancelled)
+		if !errors.Is(err, run.ErrStatusConflict) {
+			t.Fatalf("repeated Transition(queued -> cancelled) error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		assertStatus(t, s, r.ID, run.StatusCancelled)
+	})
+
+	t.Run("transition missing run", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+
+		for _, id := range []string{uuid.Must(uuid.NewV7()).String(), "abc", ""} {
+			err := s.Transition(t.Context(), id, run.StatusQueued, run.StatusRunning)
+			if !errors.Is(err, run.ErrNotFound) {
+				t.Errorf("Transition(%q) error = %v, want %v", id, err, run.ErrNotFound)
+			}
+		}
+	})
+
+	t.Run("concurrent transitions: exactly one wins", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustCreate(t, s)
+		if err := s.Transition(t.Context(), r.ID, run.StatusQueued, run.StatusRunning); err != nil {
+			t.Fatalf("Transition(queued -> running) error = %v", err)
+		}
+
+		// Worker finishing, user cancelling and reaper timing out at once,
+		// several times each. All read "running"; only one may act on it.
+		targets := []run.Status{run.StatusSucceeded, run.StatusFailed, run.StatusCancelled, run.StatusTimedOut}
+		const n = 20
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				errs[i] = s.Transition(t.Context(), r.ID, run.StatusRunning, targets[i%len(targets)])
+			})
+		}
+		wg.Wait()
+
+		var winners []int
+		for i, err := range errs {
+			switch {
+			case err == nil:
+				winners = append(winners, i)
+			case !errors.Is(err, run.ErrStatusConflict):
+				t.Errorf("call %d (-> %s) error = %v, want nil or %v", i, targets[i%len(targets)], err, run.ErrStatusConflict)
+			}
+		}
+		if len(winners) != 1 {
+			t.Fatalf("calls %v succeeded, want exactly one", winners)
+		}
+		assertStatus(t, s, r.ID, targets[winners[0]%len(targets)])
+	})
+}
+
+// mustCreate stores a new queued run and returns it.
+func mustCreate(t *testing.T, s run.Store) run.Run {
+	t.Helper()
+	r, err := s.Create(t.Context(), newRun(t))
+	if err != nil {
+		t.Fatalf("Create error = %v", err)
+	}
+	return r
+}
+
+// assertStatus fails the test unless the stored run has status want.
+func assertStatus(t *testing.T, s run.Store, id string, want run.Status) {
+	t.Helper()
+	got, err := s.GetByID(t.Context(), id)
+	if err != nil {
+		t.Fatalf("GetByID(%q) error = %v", id, err)
+	}
+	if got.Status != want {
+		t.Fatalf("GetByID(%q).Status = %s, want %s", id, got.Status, want)
+	}
 }
 
 // newDelivery returns a pull_request delivery with a fresh ID, so stores

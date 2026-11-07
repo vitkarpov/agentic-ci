@@ -121,6 +121,33 @@ func (s *MemoryStore) GetByID(_ context.Context, id string) (Run, error) {
 	return v, nil
 }
 
+// Transition moves a run from one status to another if it's still in the
+// first, see Store.Transition. The status check and the write are under one
+// lock, the way Postgres does both in one UPDATE.
+func (s *MemoryStore) Transition(_ context.Context, id string, from, to Status) error {
+	if !CanTransition(from, to) {
+		return fmt.Errorf("%w: %s -> %s", ErrInvalidTransition, from, to)
+	}
+	uid, err := uuid.Parse(id)
+	if err != nil {
+		return ErrNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	r, ok := s.runs[uid.String()]
+	if !ok {
+		return ErrNotFound
+	}
+	if r.Status != from {
+		return fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, r.ID, r.Status, from)
+	}
+	r.Status = to
+	s.runs[r.ID] = r
+	return nil
+}
+
 // cloneChecks returns a copy of checks that is never nil, unlike
 // slices.Clone(nil). A nil slice is JSON null, an empty one is [].
 func cloneChecks(checks []Check) []Check {

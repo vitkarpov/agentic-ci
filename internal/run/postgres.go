@@ -153,6 +153,60 @@ func (s *PostgresStore) CreateFromDelivery(ctx context.Context, d Delivery, r Ru
 	return existing, false, nil
 }
 
+// Transition moves a run from one status to another if it's still in the
+// first, see Store.Transition.
+//
+// The status check is the WHERE clause of the UPDATE itself, not a SELECT
+// before it: a concurrent UPDATE of the same row waits for ours to commit,
+// then rechecks WHERE against the new row, sees another status and updates
+// nothing. Read, check and write as separate queries would let both pass.
+func (s *PostgresStore) Transition(ctx context.Context, id string, from, to Status) error {
+	if !CanTransition(from, to) {
+		return fmt.Errorf("%w: %s -> %s", ErrInvalidTransition, from, to)
+	}
+	uid, err := uuid.Parse(id)
+	if err != nil {
+		return ErrNotFound
+	}
+
+	// $3 is text everywhere: as run_status in SET and text in CASE, Postgres
+	// would deduce two types for one parameter. text -> run_status is an
+	// assignment cast, so SET accepts it. Timestamps keep the CHECKs on
+	// runs true: started_at on entering running (and cleared on a requeue,
+	// the next attempt starts over), finished_at on entering a terminal
+	// status.
+	const q = `
+    UPDATE runs
+    SET status      = $3::text,
+        updated_at  = now(),
+        started_at  = CASE $3::text WHEN 'running' THEN now()
+                                    WHEN 'queued'  THEN NULL
+                                    ELSE started_at END,
+        finished_at = CASE WHEN $4::bool THEN now() END,
+        attempt     = CASE WHEN $2::text = 'running' AND $3::text = 'queued'
+                           THEN attempt + 1 ELSE attempt END
+    WHERE id = $1 AND status = $2::text`
+	tag, err := s.pool.Exec(ctx, q, uid, from, to, to.Terminal())
+	if err != nil {
+		return fmt.Errorf("transition run %s %s -> %s: %w", id, from, to, err)
+	}
+	if tag.RowsAffected() == 1 {
+		return nil
+	}
+
+	// Nothing updated: no such run, or it isn't in from. This read is only
+	// for the error: the status may have changed again since the UPDATE.
+	var current Status
+	err = s.pool.QueryRow(ctx, "SELECT status FROM runs WHERE id = $1", uid).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("transition run %s: read status: %w", id, err)
+	}
+	return fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, id, current, from)
+}
+
 // insertRun inserts r and its checks in tx and sets r.ID and r.CreatedAt to
 // the stored values.
 func insertRun(ctx context.Context, tx pgx.Tx, id uuid.UUID, r *Run) error {
