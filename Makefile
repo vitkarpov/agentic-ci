@@ -9,18 +9,24 @@ export GOOSE_DRIVER=postgres
 export GOOSE_DBSTRING=$(DATABASE_URL)
 export GOOSE_MIGRATION_DIR=migrations
 
-.PHONY: build test run run-memory clean cover lint fmt \
+.PHONY: build test test-integration run run-memory clean cover lint fmt \
 	db-up db-down db-reset psql \
 	migrate migrate-down migrate-status migrate-new
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
 
-test: db-up
-	DATABASE_URL='$(DATABASE_URL)' go test -race -count=1 -coverprofile=coverage.out ./...
+# Unit tests: no Docker, no database.
+test:
+	go test -race -count=1 ./...
+
+# Also the integration tests (build tag integration): Postgres in a
+# container started by testcontainers, not the docker compose one.
+test-integration:
+	go test -race -count=1 -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
 	go tool cover -func=coverage.out
 
-cover: test
+cover: test-integration
 	go tool cover -html=coverage.out
 
 run: build db-up migrate

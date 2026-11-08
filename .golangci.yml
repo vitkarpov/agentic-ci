@@ -1,5 +1,10 @@
 version: "2"
 
+run:
+  # Lint the integration tests too, not only what plain go build sees.
+  build-tags:
+    - integration
+
 linters:
   default: standard
   enable:

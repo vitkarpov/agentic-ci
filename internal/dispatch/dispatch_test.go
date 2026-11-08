@@ -11,23 +11,13 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/vitkarpov/agentic-ci/internal/dispatch"
-	"github.com/vitkarpov/agentic-ci/internal/pgtest"
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
-// stores are the stores every test runs against.
-var stores = map[string]func(t *testing.T) run.Store{
-	"memory":   func(*testing.T) run.Store { return run.NewMemoryStore() },
-	"postgres": func(t *testing.T) run.Store { return run.NewPostgresStore(pgtest.NewPool(t)) },
-}
-
+// TestDispatcher runs on MemoryStore. The same tests on Postgres are in
+// dispatch_postgres_test.go, behind the integration build tag.
 func TestDispatcher(t *testing.T) {
-	for name, newStore := range stores {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			testDispatcher(t, newStore)
-		})
-	}
+	testDispatcher(t, func(*testing.T) run.Store { return run.NewMemoryStore() })
 }
 
 func testDispatcher(t *testing.T, newStore func(t *testing.T) run.Store) {
