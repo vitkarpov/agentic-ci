@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -42,22 +43,30 @@ func (s *PostgresStore) GetByID(ctx context.Context, id string) (Run, error) {
 	}
 	r.CreatedAt = r.CreatedAt.UTC()
 
-	// A second query outside a transaction is fine for now: checks are
-	// written in the same transaction as the run and never change after.
-	// Identity ids grow in insertion order, so ORDER BY id keeps the order
-	// the checks were created in.
-	const qChecks = "SELECT name, status FROM checks WHERE run_id = $1 ORDER BY id"
-	rows, err := s.pool.Query(ctx, qChecks, uid)
+	if r.Checks, err = s.checks(ctx, uid); err != nil {
+		return Run{}, err
+	}
+	return r, nil
+}
+
+// checks returns the checks of a run in the order they were created.
+//
+// A query of its own, outside any transaction with the run's, is fine for
+// now: checks are written in the same transaction as the run and never
+// change after. Identity ids grow in insertion order, so ORDER BY id keeps
+// the order the checks were created in.
+func (s *PostgresStore) checks(ctx context.Context, runID uuid.UUID) ([]Check, error) {
+	const q = "SELECT name, status FROM checks WHERE run_id = $1 ORDER BY id"
+	rows, err := s.pool.Query(ctx, q, runID)
 	if err != nil {
-		return Run{}, fmt.Errorf("get checks of run %s: %w", id, err)
+		return nil, fmt.Errorf("get checks of run %s: %w", runID, err)
 	}
 	// CollectRows closes rows and returns []Check{}, not nil, for no rows.
-	r.Checks, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Check])
+	checks, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Check])
 	if err != nil {
-		return Run{}, fmt.Errorf("get checks of run %s: %w", id, err)
+		return nil, fmt.Errorf("get checks of run %s: %w", runID, err)
 	}
-
-	return r, nil
+	return checks, nil
 }
 
 // Create stores a new run and its checks in one transaction, see
@@ -205,6 +214,61 @@ func (s *PostgresStore) Transition(ctx context.Context, id string, from, to Stat
 		return fmt.Errorf("transition run %s: read status: %w", id, err)
 	}
 	return fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, id, current, from)
+}
+
+// Claim leases the oldest queued run, see Store.Claim.
+//
+// FOR UPDATE SKIP LOCKED in the subquery is what keeps concurrent claims
+// apart. FOR UPDATE locks the run it picks, so no one else can update it
+// until we commit; SKIP LOCKED makes the others pass over it to the next
+// queued run instead of waiting for it. Without the lock both would pick the
+// same id: the second UPDATE would wait for the first, then recheck only
+// "id = <picked id>", which still holds, and claim the run again.
+//
+// The UPDATE is a statement of its own, so the lock lasts until it commits:
+// claiming is one round trip, and a crash mid-claim leaves the run queued.
+func (s *PostgresStore) Claim(ctx context.Context, d time.Duration) (Lease, bool, error) {
+	if d <= 0 {
+		return Lease{}, false, fmt.Errorf("%w: %s", ErrInvalidLease, d)
+	}
+
+	// The lease is counted from the database clock, now(), like started_at,
+	// and like the reaper will compare it. Microseconds: interval can't
+	// hold nanoseconds.
+	const q = `
+    UPDATE runs
+    SET status           = 'running',
+        updated_at       = now(),
+        started_at       = now(),
+        lease_expires_at = now() + $1::bigint * interval '1 microsecond'
+    WHERE id = (
+        SELECT id FROM runs
+        WHERE status = 'queued'
+        ORDER BY created_at, id
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id, repo, commit_sha, status, created_at, lease_expires_at`
+	var l Lease
+	r := &l.Run
+	err := s.pool.QueryRow(ctx, q, d.Microseconds()).
+		Scan(&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &l.Expires)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Lease{}, false, nil
+	}
+	if err != nil {
+		return Lease{}, false, fmt.Errorf("claim run: %w", err)
+	}
+	r.CreatedAt = r.CreatedAt.UTC()
+	l.Expires = l.Expires.UTC()
+
+	// After the commit: the run is already ours, and if reading its checks
+	// fails, it stays running until the lease runs out and the reaper
+	// requeues it, like a worker that died right after claiming.
+	if r.Checks, err = s.checks(ctx, uuid.MustParse(r.ID)); err != nil {
+		return Lease{}, false, err
+	}
+	return l, true, nil
 }
 
 // insertRun inserts r and its checks in tx and sets r.ID and r.CreatedAt to

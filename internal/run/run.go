@@ -66,6 +66,14 @@ type Run struct {
 	Checks    []Check   `json:"checks"`
 }
 
+// Lease is a worker's claim on a run: the run is running and belongs to the
+// worker until Expires. A run whose lease expired is presumed abandoned and
+// is the reaper's to requeue or time out (week 5).
+type Lease struct {
+	Run     Run
+	Expires time.Time
+}
+
 // Delivery is one GitHub webhook delivery that creates a run. ID is the
 // X-GitHub-Delivery header: unique per delivery, and GitHub reuses it when
 // it redelivers, so it's the deduplication key.
@@ -96,10 +104,13 @@ var (
 	// ErrStatusConflict is returned by Store.Transition when the run isn't
 	// in the expected status: someone else moved it first.
 	ErrStatusConflict = errors.New("run status conflict")
+	// ErrInvalidLease is returned by Store.Claim when the lease duration
+	// isn't positive: the run would be abandoned the moment it's claimed.
+	ErrInvalidLease = errors.New("invalid lease duration")
 )
 
-// Store saves runs and looks them up by ID. Run IDs are UUIDs, stored and
-// returned in canonical lowercase form.
+// Store saves runs, looks them up by ID and hands queued runs to workers.
+// Run IDs are UUIDs, stored and returned in canonical lowercase form.
 type Store interface {
 	// Create stores a new run and its checks atomically: on error nothing is
 	// stored. It returns the run as stored: CreatedAt is truncated to
@@ -136,4 +147,14 @@ type Store interface {
 	// ErrStatusConflict if the run is in a status other than from. On error
 	// the run is unchanged.
 	Transition(ctx context.Context, id string, from, to Status) error
+
+	// Claim takes the oldest queued run, by CreatedAt and then ID, for a
+	// worker: moves it to running and leases it for d from now. It returns
+	// the lease, with the run as GetByID would after the claim, and true,
+	// or false if no run is queued.
+	//
+	// Concurrent calls never claim the same run, and don't wait for each
+	// other: each takes the oldest run nobody else is claiming. It returns
+	// ErrInvalidLease if d isn't positive.
+	Claim(ctx context.Context, d time.Duration) (Lease, bool, error)
 }

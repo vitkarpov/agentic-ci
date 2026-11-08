@@ -148,6 +148,47 @@ func (s *MemoryStore) Transition(_ context.Context, id string, from, to Status) 
 	return nil
 }
 
+// Claim leases the oldest queued run, see Store.Claim. Finding it and
+// moving it to running are under one lock, so two calls can't both find the
+// same run queued. A full scan is fine for a fake: Postgres uses the
+// runs_queued_idx partial index.
+func (s *MemoryStore) Claim(_ context.Context, d time.Duration) (Lease, bool, error) {
+	if d <= 0 {
+		return Lease{}, false, fmt.Errorf("%w: %s", ErrInvalidLease, d)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var oldest Run
+	found := false
+	for _, r := range s.runs {
+		if r.Status == StatusQueued && (!found || queuedBefore(r, oldest)) {
+			oldest, found = r, true
+		}
+	}
+	if !found {
+		return Lease{}, false, nil
+	}
+	oldest.Status = StatusRunning
+	s.runs[oldest.ID] = oldest
+
+	oldest.Checks = cloneChecks(oldest.Checks)
+	// Microseconds in UTC, like timestamptz.
+	expires := time.Now().Add(d).Truncate(time.Microsecond).UTC()
+	return Lease{Run: oldest, Expires: expires}, true, nil
+}
+
+// queuedBefore reports whether a comes before b in the queue: older first,
+// ties broken by ID. IDs are canonical lowercase text, so comparing strings
+// orders them like Postgres orders uuid.
+func queuedBefore(a, b Run) bool {
+	if !a.CreatedAt.Equal(b.CreatedAt) {
+		return a.CreatedAt.Before(b.CreatedAt)
+	}
+	return a.ID < b.ID
+}
+
 // cloneChecks returns a copy of checks that is never nil, unlike
 // slices.Clone(nil). A nil slice is JSON null, an empty one is [].
 func cloneChecks(checks []Check) []Check {

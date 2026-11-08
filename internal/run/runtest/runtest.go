@@ -17,8 +17,9 @@ import (
 )
 
 // TestStore checks that a Store implementation meets the run.Store contract.
-// newStore is called once per subtest. Subtests run in parallel and every
-// run gets a fresh UUIDv7, so stores may share state (e.g. one database).
+// newStore is called once per subtest and must return an empty store of its
+// own: subtests run in parallel, and Claim takes whatever run is oldest, so
+// with shared state one subtest would claim another's runs.
 func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 	t.Run("create then get", func(t *testing.T) {
 		t.Parallel()
@@ -489,16 +490,182 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		}
 		assertStatus(t, s, r.ID, targets[winners[0]%len(targets)])
 	})
+
+	t.Run("claim from empty queue", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || ok {
+			t.Fatalf("Claim() of empty store = %+v, %t, %v, want false, nil", l, ok, err)
+		}
+
+		// Runs that aren't queued aren't in the queue.
+		r := mustCreate(t, s)
+		if err := s.Transition(t.Context(), r.ID, run.StatusQueued, run.StatusCancelled); err != nil {
+			t.Fatalf("Transition(queued -> cancelled) error = %v", err)
+		}
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || ok {
+			t.Fatalf("Claim() with only a cancelled run = %+v, %t, %v, want false, nil", l, ok, err)
+		}
+	})
+
+	t.Run("claim oldest first", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+
+		// Created out of order; two share CreatedAt, so the ID decides.
+		// In the past: started_at = now() must not be before created_at.
+		base := time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
+		var want []run.Run
+		for _, offset := range []time.Duration{2 * time.Second, 0, time.Second, time.Second} {
+			r := newRun(t)
+			r.CreatedAt = base.Add(offset)
+			want = append(want, mustCreateRun(t, s, r))
+		}
+		slices.SortFunc(want, func(a, b run.Run) int {
+			if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+				return c
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+
+		for i, w := range want {
+			l, ok, err := s.Claim(t.Context(), time.Minute)
+			if err != nil || !ok {
+				t.Fatalf("Claim() #%d = %t, %v, want true, nil", i, ok, err)
+			}
+			w.Status = run.StatusRunning
+			assertSameRun(t, fmt.Sprintf("Claim() #%d", i), l.Run, w)
+
+			got, err := s.GetByID(t.Context(), w.ID)
+			if err != nil {
+				t.Fatalf("GetByID(%q) error = %v", w.ID, err)
+			}
+			assertSameRun(t, fmt.Sprintf("GetByID after Claim() #%d", i), got, w)
+		}
+
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || ok {
+			t.Fatalf("Claim() after all claimed = %+v, %t, %v, want false, nil", l, ok, err)
+		}
+	})
+
+	t.Run("claimed run is leased", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustCreate(t, s)
+
+		const d = time.Hour
+		before := time.Now()
+		l, ok, err := s.Claim(t.Context(), d)
+		after := time.Now()
+		if err != nil || !ok {
+			t.Fatalf("Claim(%s) = %t, %v, want true, nil", d, ok, err)
+		}
+		if l.Run.ID != r.ID {
+			t.Fatalf("Claim(%s).Run.ID = %s, want %s", d, l.Run.ID, r.ID)
+		}
+		// The store may count from its own clock, a database's, so allow
+		// some skew against ours.
+		const skew = time.Minute
+		if l.Expires.Before(before.Add(d-skew)) || l.Expires.After(after.Add(d+skew)) {
+			t.Errorf("Claim(%s).Expires = %v, want %v from now", d, l.Expires, d)
+		}
+		if l.Expires.Location() != time.UTC {
+			t.Errorf("Claim(%s).Expires = %v, want UTC", d, l.Expires)
+		}
+
+		// The claimed run is an ordinary running run: the worker finishes
+		// it with Transition.
+		if err := s.Transition(t.Context(), r.ID, run.StatusRunning, run.StatusSucceeded); err != nil {
+			t.Fatalf("Transition(running -> succeeded) of claimed run: error = %v", err)
+		}
+	})
+
+	t.Run("claim with invalid lease", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustCreate(t, s)
+
+		for _, d := range []time.Duration{0, -time.Second} {
+			if _, _, err := s.Claim(t.Context(), d); !errors.Is(err, run.ErrInvalidLease) {
+				t.Errorf("Claim(%s) error = %v, want %v", d, err, run.ErrInvalidLease)
+			}
+		}
+		assertStatus(t, s, r.ID, run.StatusQueued)
+	})
+
+	t.Run("concurrent claims: no run claimed twice", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+
+		// Workers drain the queue, each claiming until it's empty, so they
+		// race for every run, not just the first. Every run must be claimed
+		// exactly once.
+		const runs, workers = 50, 8
+		queued := make(map[string]bool, runs)
+		for range runs {
+			queued[mustCreate(t, s).ID] = true
+		}
+
+		claimed := make([][]string, workers)
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Go(func() {
+				for {
+					l, ok, err := s.Claim(t.Context(), time.Minute)
+					if err != nil {
+						t.Errorf("worker %d: Claim() error = %v", w, err)
+						return
+					}
+					if !ok {
+						return
+					}
+					claimed[w] = append(claimed[w], l.Run.ID)
+				}
+			})
+		}
+		wg.Wait()
+		if t.Failed() {
+			t.FailNow()
+		}
+
+		claimedBy := make(map[string][]int)
+		for w, ids := range claimed {
+			for _, id := range ids {
+				claimedBy[id] = append(claimedBy[id], w)
+			}
+		}
+		for id, who := range claimedBy {
+			if !queued[id] {
+				t.Errorf("workers %v claimed run %s, which was never queued", who, id)
+			}
+			if len(who) > 1 {
+				t.Errorf("run %s claimed by workers %v, want by one", id, who)
+			}
+		}
+		for id := range queued {
+			if len(claimedBy[id]) == 0 {
+				t.Errorf("run %s not claimed by any worker", id)
+			}
+			assertStatus(t, s, id, run.StatusRunning)
+		}
+	})
 }
 
 // mustCreate stores a new queued run and returns it.
 func mustCreate(t *testing.T, s run.Store) run.Run {
 	t.Helper()
-	r, err := s.Create(t.Context(), newRun(t))
+	return mustCreateRun(t, s, newRun(t))
+}
+
+// mustCreateRun stores r and returns it as stored.
+func mustCreateRun(t *testing.T, s run.Store, r run.Run) run.Run {
+	t.Helper()
+	created, err := s.Create(t.Context(), r)
 	if err != nil {
-		t.Fatalf("Create error = %v", err)
+		t.Fatalf("Create(%+v) error = %v", r, err)
 	}
-	return r
+	return created
 }
 
 // assertStatus fails the test unless the stored run has status want.
