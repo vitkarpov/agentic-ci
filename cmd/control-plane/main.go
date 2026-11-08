@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,10 +18,20 @@ import (
 
 	"github.com/vitkarpov/agentic-ci/internal/api"
 	"github.com/vitkarpov/agentic-ci/internal/config"
+	"github.com/vitkarpov/agentic-ci/internal/dispatch"
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
 var version = "dev"
+
+// Dispatching, until runs are executed as Kubernetes Jobs (week 3). The
+// lease is far longer than the stub needs; the reaper that acts on expired
+// leases comes in week 5.
+const (
+	dispatchLease = 30 * time.Second
+	dispatchPoll  = time.Second
+	stubDelay     = 2 * time.Second
+)
 
 func main() {
 	if err := serve(); err != nil {
@@ -57,6 +68,27 @@ func serve() error {
 	}
 	logger.Info("listening", "address", cfg.Addr)
 
+	// Dispatchers stop claiming when ctx ends and finish the run in hand.
+	// Deferred after closeStore, so they're waited for before the store
+	// closes. stop first: if the server fails to listen, nothing else
+	// cancels ctx and Wait would block forever.
+	var dispatchers sync.WaitGroup
+	defer func() {
+		stop()
+		dispatchers.Wait()
+	}()
+	for i := range cfg.DispatchWorkers {
+		d := &dispatch.Dispatcher{
+			Store:    store,
+			Executor: dispatch.Stub{Delay: stubDelay},
+			Logger:   logger.With("dispatcher", i),
+			Lease:    dispatchLease,
+			Poll:     dispatchPoll,
+		}
+		dispatchers.Go(func() { d.Run(ctx) })
+	}
+	logger.Info("dispatching", "workers", cfg.DispatchWorkers)
+
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
 
@@ -73,6 +105,8 @@ func serve() error {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
+	// Here, not only in the defer, so that "stopped" means stopped.
+	dispatchers.Wait()
 	logger.Info("stopped")
 	return nil
 }

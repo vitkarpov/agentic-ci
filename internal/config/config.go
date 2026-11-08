@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -22,6 +23,7 @@ type Config struct {
 	WebhookSecret   string        // GITHUB_WEBHOOK_SECRET, required
 	Store           string        // STORE, StoreMemory or StorePostgres, required
 	DatabaseURL     string        // DATABASE_URL, required if Store is StorePostgres
+	DispatchWorkers int           // DISPATCH_WORKERS, default 1, 0 disables dispatching
 }
 
 // Load reads Config from the environment. Unset or empty variables get their
@@ -31,6 +33,7 @@ func Load() (Config, error) {
 		Addr:            ":8080",
 		LogLevel:        slog.LevelInfo,
 		ShutdownTimeout: 10 * time.Second,
+		DispatchWorkers: 1,
 		WebhookSecret:   os.Getenv("GITHUB_WEBHOOK_SECRET"),
 		Store:           os.Getenv("STORE"),
 		DatabaseURL:     os.Getenv("DATABASE_URL"),
@@ -61,6 +64,17 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("SHUTDOWN_TIMEOUT=%q: must be positive", v)
 		}
 		cfg.ShutdownTimeout = d
+	}
+
+	if v := os.Getenv("DISPATCH_WORKERS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("DISPATCH_WORKERS=%q: %w", v, err)
+		}
+		if n < 0 {
+			return Config{}, fmt.Errorf("DISPATCH_WORKERS=%q: must not be negative", v)
+		}
+		cfg.DispatchWorkers = n
 	}
 
 	// No default: a deploy that forgets STORE must not silently keep runs

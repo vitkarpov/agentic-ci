@@ -27,6 +27,7 @@ func TestConfig(t *testing.T) {
 				ShutdownTimeout: 10 * time.Second,
 				WebhookSecret:   "secret",
 				Store:           config.StoreMemory,
+				DispatchWorkers: 1,
 			},
 		},
 		{
@@ -38,6 +39,7 @@ func TestConfig(t *testing.T) {
 				"GITHUB_WEBHOOK_SECRET": "secret",
 				"STORE":                 "postgres",
 				"DATABASE_URL":          "postgres://localhost/db",
+				"DISPATCH_WORKERS":      "4",
 			},
 			want: config.Config{
 				Addr:            ":8081",
@@ -46,6 +48,7 @@ func TestConfig(t *testing.T) {
 				WebhookSecret:   "secret",
 				Store:           config.StorePostgres,
 				DatabaseURL:     "postgres://localhost/db",
+				DispatchWorkers: 4,
 			},
 		},
 		{
@@ -114,6 +117,39 @@ func TestConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "dispatching disabled",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
+				"DISPATCH_WORKERS":      "0",
+			},
+			want: config.Config{
+				Addr:            ":8080",
+				LogLevel:        slog.LevelInfo,
+				ShutdownTimeout: 10 * time.Second,
+				WebhookSecret:   "secret",
+				Store:           config.StoreMemory,
+			},
+		},
+		{
+			name: "negative dispatch workers",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
+				"DISPATCH_WORKERS":      "-1",
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid dispatch workers",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
+				"DISPATCH_WORKERS":      "two",
+			},
+			wantErr: true,
+		},
+		{
 			name:    "no webhook secret",
 			env:     map[string]string{"STORE": "memory"},
 			wantErr: true,
@@ -122,7 +158,7 @@ func TestConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, k := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "GITHUB_WEBHOOK_SECRET", "STORE", "DATABASE_URL"} {
+			for _, k := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "GITHUB_WEBHOOK_SECRET", "STORE", "DATABASE_URL", "DISPATCH_WORKERS"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tt.env {
