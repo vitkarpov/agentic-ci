@@ -1,0 +1,47 @@
+# One check run by hand: clone a public repo at a fixed commit, run go test.
+#   kubectl apply -f deploy/examples/namespace.yaml
+#   kubectl create -f deploy/examples/go-test-job.yaml
+# create, not apply: generateName gives every run its own Job.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: go-test-
+  namespace: agentic-ci-runs
+  labels:
+    app.kubernetes.io/name: agentic-ci-check
+spec:
+  # A failing test is a result, not a glitch: running it again won't help.
+  backoffLimit: 0
+  # Whole Job, including image pull and clone.
+  activeDeadlineSeconds: 300
+  # Delete the Job and its Pod 10 minutes after it finishes.
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentic-ci-check
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: check
+          image: golang:1.27
+          env:
+            - name: REPO
+              value: https://github.com/google/uuid
+            - name: COMMIT
+              value: 0f11ee6918f41a04c201eceeadf612a377bc7fbc # v1.6.0
+          command: ["sh", "-euc"]
+          args:
+            - |
+              git init -q /src && cd /src
+              git fetch -q --depth 1 "$REPO" "$COMMIT"
+              git checkout -q FETCH_HEAD
+              go test ./...
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
