@@ -9,12 +9,19 @@ export GOOSE_DRIVER=postgres
 export GOOSE_DBSTRING=$(DATABASE_URL)
 export GOOSE_MIGRATION_DIR=migrations
 
-.PHONY: build test test-integration run run-memory clean cover lint fmt \
+KIND_CLUSTER := agentic-ci
+WORKER_IMAGE ?= agentic-ci-worker:dev
+
+.PHONY: build build-worker test test-integration run run-memory clean cover lint fmt \
 	db-up db-down db-reset psql \
-	migrate migrate-down migrate-status migrate-new
+	migrate migrate-down migrate-status migrate-new \
+	worker-image worker-load
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
+
+build-worker:
+	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/worker ./cmd/worker
 
 # Unit tests: no Docker, no database.
 test:
@@ -65,6 +72,14 @@ migrate-status:
 migrate-new:
 	$(if $(name),,$(error usage: make migrate-new name=<name>))
 	go tool goose -s create $(name) sql
+
+worker-image:
+	docker build -f deploy/worker/Dockerfile --build-arg VERSION=$(VERSION) -t $(WORKER_IMAGE) .
+
+# kind nodes have their own containerd: an image built on the host is not
+# there until loaded.
+worker-load: worker-image
+	kind load docker-image --name $(KIND_CLUSTER) $(WORKER_IMAGE)
 
 clean:
 	rm -rf $(BIN_DIR)

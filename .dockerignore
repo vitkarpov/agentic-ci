@@ -1,0 +1,6 @@
+# Only go.mod, go.sum, cmd/ and internal/ are copied; keep the context small.
+.git
+bin
+coverage.out
+weeks
+docs
