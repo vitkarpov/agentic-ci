@@ -1,6 +1,7 @@
 # The worker as a Job: same check as go-test-job.yaml, but build, lint and
 # test, with the result as JSON on stdout.
 #   make worker-load
+#   kubectl apply -f deploy/k8s/runs.yaml
 #   kubectl create -f deploy/examples/worker-job.yaml
 apiVersion: batch/v1
 kind: Job
@@ -23,6 +24,7 @@ spec:
         app.kubernetes.io/name: agentic-ci-check
     spec:
       restartPolicy: Never
+      serviceAccountName: agentic-ci-worker
       automountServiceAccountToken: false
       # SIGTERM to the worker -> it kills the running step and prints the
       # result; it needs a moment, not 30 s.
@@ -39,6 +41,10 @@ spec:
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           resources:
             requests:
               cpu: 500m
@@ -46,3 +52,4 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+              ephemeral-storage: 2Gi

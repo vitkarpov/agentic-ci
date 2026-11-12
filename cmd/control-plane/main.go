@@ -15,22 +15,29 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/vitkarpov/agentic-ci/internal/api"
 	"github.com/vitkarpov/agentic-ci/internal/config"
 	"github.com/vitkarpov/agentic-ci/internal/dispatch"
+	"github.com/vitkarpov/agentic-ci/internal/jobs"
 	"github.com/vitkarpov/agentic-ci/internal/run"
 )
 
 var version = "dev"
 
-// Dispatching, until runs are executed as Kubernetes Jobs (week 3). The
-// lease is far longer than the stub needs; the reaper that acts on expired
-// leases comes in week 5.
+// Dispatching. The reaper that acts on expired leases comes in week 5.
 const (
-	dispatchLease = 30 * time.Second
-	dispatchPoll  = time.Second
-	stubDelay     = 2 * time.Second
+	dispatchPoll = time.Second
+	// With the stub, far longer than it needs.
+	stubLease = 30 * time.Second
+	stubDelay = 2 * time.Second
+	// With Jobs, the lease outlives the Job's activeDeadlineSeconds by this
+	// much: Kubernetes ends the Job before the run stops being ours, and
+	// there's time left to read the verdict and record it.
+	jobLeaseMargin = time.Minute
+	jobPoll        = 2 * time.Second
 )
 
 func main() {
@@ -77,17 +84,21 @@ func serve() error {
 		stop()
 		dispatchers.Wait()
 	}()
+	executor, lease, err := newExecutor(cfg, logger)
+	if err != nil {
+		return err
+	}
 	for i := range cfg.DispatchWorkers {
 		d := &dispatch.Dispatcher{
 			Store:    store,
-			Executor: dispatch.Stub{Delay: stubDelay},
+			Executor: executor,
 			Logger:   logger.With("dispatcher", i),
-			Lease:    dispatchLease,
+			Lease:    lease,
 			Poll:     dispatchPoll,
 		}
 		dispatchers.Go(func() { d.Run(ctx) })
 	}
-	logger.Info("dispatching", "workers", cfg.DispatchWorkers)
+	logger.Info("dispatching", "workers", cfg.DispatchWorkers, "executor", cfg.Executor, "lease", lease.String())
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
@@ -109,6 +120,47 @@ func serve() error {
 	dispatchers.Wait()
 	logger.Info("stopped")
 	return nil
+}
+
+// newExecutor returns the executor chosen by cfg.Executor and the lease its
+// runs need.
+func newExecutor(cfg config.Config, logger *slog.Logger) (dispatch.Executor, time.Duration, error) {
+	if cfg.Executor != config.ExecutorKubernetes {
+		return dispatch.Stub{Delay: stubDelay}, stubLease, nil
+	}
+
+	spec := jobs.Spec{
+		Namespace:        cfg.JobNamespace,
+		Image:            cfg.WorkerImage,
+		ServiceAccount:   cfg.WorkerAccount,
+		Timeout:          cfg.RunTimeout,
+		Resources:        jobs.DefaultResources(),
+		TTLAfterFinished: cfg.JobTTL,
+	}
+	if err := spec.Validate(); err != nil {
+		return nil, 0, fmt.Errorf("job spec: %w", err)
+	}
+
+	// KUBECONFIG or ~/.kube/config when run on a laptop, the Pod's service
+	// account when run in the cluster (week 4).
+	restCfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+		clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{},
+	).ClientConfig()
+	if err != nil {
+		return nil, 0, fmt.Errorf("kubernetes config: %w", err)
+	}
+	client, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return nil, 0, fmt.Errorf("kubernetes client: %w", err)
+	}
+	logger.Info("kubernetes executor", "host", restCfg.Host, "namespace", spec.Namespace, "image", spec.Image)
+
+	return &jobs.Executor{
+		Client: client,
+		Spec:   spec,
+		Logger: logger,
+		Poll:   jobPoll,
+	}, spec.ActiveDeadline() + jobLeaseMargin, nil
 }
 
 // openStore returns the store chosen by cfg.Store and a function that

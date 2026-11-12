@@ -1,5 +1,5 @@
 # One check run by hand: clone a public repo at a fixed commit, run go test.
-#   kubectl apply -f deploy/examples/namespace.yaml
+#   kubectl apply -f deploy/k8s/runs.yaml
 #   kubectl create -f deploy/examples/go-test-job.yaml
 # create, not apply: generateName gives every run its own Job.
 apiVersion: batch/v1
@@ -22,7 +22,16 @@ spec:
         app.kubernetes.io/name: agentic-ci-check
     spec:
       restartPolicy: Never
+      serviceAccountName: agentic-ci-worker
       automountServiceAccountToken: false
+      # The namespace enforces Pod Security "restricted" (day 3): golang:1.27
+      # runs as root by default, so pick a user; HOME and the Go caches go
+      # to /tmp, the only place it can write.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: check
           image: golang:1.27
@@ -31,13 +40,21 @@ spec:
               value: https://github.com/google/uuid
             - name: COMMIT
               value: 0f11ee6918f41a04c201eceeadf612a377bc7fbc # v1.6.0
+            - name: HOME
+              value: /tmp
+            - name: GOPATH
+              value: /tmp/go
           command: ["sh", "-euc"]
           args:
             - |
-              git init -q /src && cd /src
+              git init -q /tmp/src && cd /tmp/src
               git fetch -q --depth 1 "$REPO" "$COMMIT"
               git checkout -q FETCH_HEAD
               go test ./...
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             requests:
               cpu: 500m
@@ -45,3 +62,4 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+              ephemeral-storage: 2Gi

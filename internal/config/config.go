@@ -15,6 +15,12 @@ const (
 	StorePostgres = "postgres"
 )
 
+// Executors runs can be executed by, see Config.Executor.
+const (
+	ExecutorStub       = "stub"
+	ExecutorKubernetes = "kubernetes"
+)
+
 // Config is the service configuration.
 type Config struct {
 	Addr            string        // HTTP_ADDR, default ":8080"
@@ -24,6 +30,15 @@ type Config struct {
 	Store           string        // STORE, StoreMemory or StorePostgres, required
 	DatabaseURL     string        // DATABASE_URL, required if Store is StorePostgres
 	DispatchWorkers int           // DISPATCH_WORKERS, default 1, 0 disables dispatching
+	Executor        string        // EXECUTOR, ExecutorStub or ExecutorKubernetes, default stub
+
+	// Used if Executor is ExecutorKubernetes. The cluster comes from
+	// KUBECONFIG or ~/.kube/config, or the in-cluster config.
+	JobNamespace  string        // JOB_NAMESPACE, default "agentic-ci-runs"
+	WorkerImage   string        // WORKER_IMAGE, default "agentic-ci-worker:dev"
+	WorkerAccount string        // WORKER_SERVICE_ACCOUNT, default "agentic-ci-worker"
+	RunTimeout    time.Duration // RUN_TIMEOUT, default 5m, the worker's -timeout
+	JobTTL        time.Duration // JOB_TTL, default 10m, ttlSecondsAfterFinished
 }
 
 // Load reads Config from the environment. Unset or empty variables get their
@@ -34,6 +49,12 @@ func Load() (Config, error) {
 		LogLevel:        slog.LevelInfo,
 		ShutdownTimeout: 10 * time.Second,
 		DispatchWorkers: 1,
+		Executor:        ExecutorStub,
+		JobNamespace:    "agentic-ci-runs",
+		WorkerImage:     "agentic-ci-worker:dev",
+		WorkerAccount:   "agentic-ci-worker",
+		RunTimeout:      5 * time.Minute,
+		JobTTL:          10 * time.Minute,
 		WebhookSecret:   os.Getenv("GITHUB_WEBHOOK_SECRET"),
 		Store:           os.Getenv("STORE"),
 		DatabaseURL:     os.Getenv("DATABASE_URL"),
@@ -77,6 +98,28 @@ func Load() (Config, error) {
 		cfg.DispatchWorkers = n
 	}
 
+	if v := os.Getenv("EXECUTOR"); v != "" {
+		if v != ExecutorStub && v != ExecutorKubernetes {
+			return Config{}, fmt.Errorf("EXECUTOR=%q: want %q or %q", v, ExecutorStub, ExecutorKubernetes)
+		}
+		cfg.Executor = v
+	}
+	for name, dst := range map[string]*string{
+		"JOB_NAMESPACE":          &cfg.JobNamespace,
+		"WORKER_IMAGE":           &cfg.WorkerImage,
+		"WORKER_SERVICE_ACCOUNT": &cfg.WorkerAccount,
+	} {
+		if v := os.Getenv(name); v != "" {
+			*dst = v
+		}
+	}
+	if err := positiveDuration("RUN_TIMEOUT", &cfg.RunTimeout); err != nil {
+		return Config{}, err
+	}
+	if err := positiveDuration("JOB_TTL", &cfg.JobTTL); err != nil {
+		return Config{}, err
+	}
+
 	// No default: a deploy that forgets STORE must not silently keep runs
 	// in memory and lose them on restart.
 	if cfg.Store != StoreMemory && cfg.Store != StorePostgres {
@@ -88,4 +131,21 @@ func Load() (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// positiveDuration sets *d from the environment variable name, if it's set.
+func positiveDuration(name string, d *time.Duration) error {
+	v := os.Getenv(name)
+	if v == "" {
+		return nil
+	}
+	parsed, err := time.ParseDuration(v)
+	if err != nil {
+		return fmt.Errorf("%s=%q: %w", name, v, err)
+	}
+	if parsed <= 0 {
+		return fmt.Errorf("%s=%q: must be positive", name, v)
+	}
+	*d = parsed
+	return nil
 }

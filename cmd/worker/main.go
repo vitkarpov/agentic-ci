@@ -38,13 +38,15 @@ func main() {
 
 func run() int {
 	var (
-		opts    worker.Options
-		timeout time.Duration
+		opts       worker.Options
+		timeout    time.Duration
+		statusFile string
 	)
 	flag.StringVar(&opts.Repo, "repo", "", "repository URL, https")
 	flag.StringVar(&opts.Commit, "commit", "", "full SHA-1 of the commit to check")
 	flag.StringVar(&opts.Dir, "dir", "", "empty directory to check out into (default: a new temporary directory)")
 	flag.DurationVar(&timeout, "timeout", 10*time.Minute, "deadline for all the steps")
+	flag.StringVar(&statusFile, "status-file", "", "file to write the overall status to, e.g. /dev/termination-log (default: none)")
 	flag.IntVar(&opts.MaxOutput, "max-output", worker.DefaultMaxOutput, "bytes of output kept per step, the last ones")
 	flag.Parse()
 
@@ -83,6 +85,14 @@ func run() int {
 	res := worker.Run(ctx, opts)
 	logger.Info("checked", "status", res.Status, "duration_ms", res.DurationMS)
 
+	// In a Job, the status goes to the termination message: a few bytes
+	// the control plane reads from the Pod status, unlike the JSON, which
+	// it would have to fish out of the logs.
+	if statusFile != "" {
+		if err := os.WriteFile(statusFile, []byte(res.Status), 0o600); err != nil {
+			logger.Error("write status file", "error", err)
+		}
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(res); err != nil {
 		logger.Error("write result", "error", err)
 		return exitNoVerdict

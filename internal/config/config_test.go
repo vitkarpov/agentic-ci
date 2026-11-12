@@ -28,18 +28,30 @@ func TestConfig(t *testing.T) {
 				WebhookSecret:   "secret",
 				Store:           config.StoreMemory,
 				DispatchWorkers: 1,
+				Executor:        config.ExecutorStub,
+				JobNamespace:    "agentic-ci-runs",
+				WorkerImage:     "agentic-ci-worker:dev",
+				WorkerAccount:   "agentic-ci-worker",
+				RunTimeout:      5 * time.Minute,
+				JobTTL:          10 * time.Minute,
 			},
 		},
 		{
 			name: "all set",
 			env: map[string]string{
-				"HTTP_ADDR":             ":8081",
-				"LOG_LEVEL":             "debug",
-				"SHUTDOWN_TIMEOUT":      "5s",
-				"GITHUB_WEBHOOK_SECRET": "secret",
-				"STORE":                 "postgres",
-				"DATABASE_URL":          "postgres://localhost/db",
-				"DISPATCH_WORKERS":      "4",
+				"HTTP_ADDR":              ":8081",
+				"LOG_LEVEL":              "debug",
+				"SHUTDOWN_TIMEOUT":       "5s",
+				"GITHUB_WEBHOOK_SECRET":  "secret",
+				"STORE":                  "postgres",
+				"DATABASE_URL":           "postgres://localhost/db",
+				"DISPATCH_WORKERS":       "4",
+				"EXECUTOR":               "kubernetes",
+				"JOB_NAMESPACE":          "runs",
+				"WORKER_IMAGE":           "worker:1",
+				"WORKER_SERVICE_ACCOUNT": "w",
+				"RUN_TIMEOUT":            "1m",
+				"JOB_TTL":                "1h",
 			},
 			want: config.Config{
 				Addr:            ":8081",
@@ -49,6 +61,12 @@ func TestConfig(t *testing.T) {
 				Store:           config.StorePostgres,
 				DatabaseURL:     "postgres://localhost/db",
 				DispatchWorkers: 4,
+				Executor:        config.ExecutorKubernetes,
+				JobNamespace:    "runs",
+				WorkerImage:     "worker:1",
+				WorkerAccount:   "w",
+				RunTimeout:      time.Minute,
+				JobTTL:          time.Hour,
 			},
 		},
 		{
@@ -129,6 +147,12 @@ func TestConfig(t *testing.T) {
 				ShutdownTimeout: 10 * time.Second,
 				WebhookSecret:   "secret",
 				Store:           config.StoreMemory,
+				Executor:        config.ExecutorStub,
+				JobNamespace:    "agentic-ci-runs",
+				WorkerImage:     "agentic-ci-worker:dev",
+				WorkerAccount:   "agentic-ci-worker",
+				RunTimeout:      5 * time.Minute,
+				JobTTL:          10 * time.Minute,
 			},
 		},
 		{
@@ -150,6 +174,33 @@ func TestConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "unknown executor",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
+				"EXECUTOR":              "docker",
+			},
+			wantErr: true,
+		},
+		{
+			name: "zero run timeout",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
+				"RUN_TIMEOUT":           "0s",
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid job ttl",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
+				"JOB_TTL":               "10",
+			},
+			wantErr: true,
+		},
+		{
 			name:    "no webhook secret",
 			env:     map[string]string{"STORE": "memory"},
 			wantErr: true,
@@ -158,7 +209,8 @@ func TestConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, k := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "GITHUB_WEBHOOK_SECRET", "STORE", "DATABASE_URL", "DISPATCH_WORKERS"} {
+			for _, k := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "GITHUB_WEBHOOK_SECRET", "STORE", "DATABASE_URL", "DISPATCH_WORKERS",
+				"EXECUTOR", "JOB_NAMESPACE", "WORKER_IMAGE", "WORKER_SERVICE_ACCOUNT", "RUN_TIMEOUT", "JOB_TTL"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tt.env {

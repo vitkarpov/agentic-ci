@@ -15,7 +15,7 @@ WORKER_IMAGE ?= agentic-ci-worker:dev
 .PHONY: build build-worker test test-integration run run-memory clean cover lint fmt \
 	db-up db-down db-reset psql \
 	migrate migrate-down migrate-status migrate-new \
-	worker-image worker-load
+	worker-image worker-load k8s-apply run-k8s
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
@@ -80,6 +80,14 @@ worker-image:
 # there until loaded.
 worker-load: worker-image
 	kind load docker-image --name $(KIND_CLUSTER) $(WORKER_IMAGE)
+
+# Namespaces, quota, service accounts and RBAC for the checks.
+k8s-apply:
+	kubectl apply -f deploy/k8s/runs.yaml
+
+# Runs as Jobs in the current kubectl context, with your own credentials.
+run-k8s: build k8s-apply
+	GITHUB_WEBHOOK_SECRET=secret STORE=memory EXECUTOR=kubernetes WORKER_IMAGE=$(WORKER_IMAGE) ./$(BIN_DIR)/$(BINARY)
 
 clean:
 	rm -rf $(BIN_DIR)
