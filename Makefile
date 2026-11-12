@@ -81,9 +81,10 @@ worker-image:
 worker-load: worker-image
 	kind load docker-image --name $(KIND_CLUSTER) $(WORKER_IMAGE)
 
-# Namespaces, quota, service accounts and RBAC for the checks.
+# Namespaces, quota, service accounts, RBAC and admission policies for the
+# checks.
 k8s-apply:
-	kubectl apply -f deploy/k8s/runs.yaml
+	kubectl apply -f deploy/k8s/runs.yaml -f deploy/k8s/policy.yaml
 
 # Runs as Jobs in the current kubectl context, with your own credentials.
 run-k8s: build k8s-apply

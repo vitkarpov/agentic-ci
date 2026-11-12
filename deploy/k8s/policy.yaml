@@ -1,0 +1,105 @@
+# What may exist in agentic-ci-runs, enforced by the API server.
+#   kubectl apply -f deploy/k8s/policy.yaml
+#
+# RBAC lets the control plane create Jobs, and a Job's Pod template can mount
+# any Secret and use any ServiceAccount of its namespace: RBAC checks who
+# creates the Job, not what's in it. These policies check what's in it.
+
+# Jobs the control plane creates must look like the ones jobs.Spec builds: the
+# worker image as the worker service account, no token, no secrets in any
+# form. A bug that puts something else into the template becomes a rejected
+# request instead of a leak.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentic-ci-check-jobs
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
+  # Only the control plane: people with cluster-admin can read the secrets
+  # directly anyway, and the hand-written examples use other images.
+  matchConditions:
+    - name: control-plane
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:agentic-ci:agentic-ci-control-plane'
+  variables:
+    - name: pod
+      expression: object.spec.template.spec
+    - name: containers
+      expression: >-
+        variables.pod.containers +
+        (has(variables.pod.initContainers) ? variables.pod.initContainers : [])
+  validations:
+    - expression: >-
+        has(variables.pod.serviceAccountName) &&
+        variables.pod.serviceAccountName == 'agentic-ci-worker'
+      message: "checks run as the agentic-ci-worker service account"
+    - expression: >-
+        has(variables.pod.automountServiceAccountToken) &&
+        variables.pod.automountServiceAccountToken == false
+      message: "checks must not mount a service account token"
+    # emptyDir only: no secret, configMap, projected (a token), hostPath, PVC.
+    - expression: >-
+        !has(variables.pod.volumes) || variables.pod.volumes.all(v, has(v.emptyDir))
+      message: "checks may only use emptyDir volumes"
+    - expression: "!has(variables.pod.imagePullSecrets)"
+      message: "checks must not reference image pull secrets"
+    - expression: >-
+        variables.containers.all(c, !has(c.envFrom) &&
+          (!has(c.env) || c.env.all(e, !has(e.valueFrom))))
+      message: "checks may only have literal env values: no envFrom, no valueFrom"
+    # Otherwise the control plane could run any image with the worker's
+    # setup. Week 4: the registry prefix goes here.
+    - expression: >-
+        variables.containers.all(c,
+          c.image.startsWith('agentic-ci-worker:') || c.image.startsWith('agentic-ci-worker@'))
+      message: "checks run the agentic-ci-worker image"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentic-ci-check-jobs
+spec:
+  policyName: agentic-ci-check-jobs
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: agentic-ci-runs
+---
+# Nothing in agentic-ci-runs is worth stealing, and it stays that way: whoever
+# can create Jobs there can read every Secret there. This applies to
+# everyone, cluster-admin included; the control plane's own secrets live in
+# agentic-ci.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentic-ci-runs-no-secrets
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["secrets"]
+  validations:
+    - expression: "false"
+      message: "no secrets in agentic-ci-runs: any Job there could mount them"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentic-ci-runs-no-secrets
+spec:
+  policyName: agentic-ci-runs-no-secrets
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: agentic-ci-runs
