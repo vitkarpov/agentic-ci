@@ -86,9 +86,14 @@ worker-load: worker-image
 k8s-apply:
 	kubectl apply -f deploy/k8s/runs.yaml -f deploy/k8s/policy.yaml
 
-# Runs as Jobs in the current kubectl context, with your own credentials.
-run-k8s: build k8s-apply
-	GITHUB_WEBHOOK_SECRET=secret STORE=memory EXECUTOR=kubernetes WORKER_IMAGE=$(WORKER_IMAGE) ./$(BIN_DIR)/$(BINARY)
+# Runs as Jobs in the current kubectl context, with your own credentials,
+# runs in Postgres. Workers report to the control plane on this machine:
+# CONTROL_PLANE_URL defaults to host.docker.internal:8080.
+RUN_TOKEN_KEY ?= dev-run-token-key-not-a-secret
+run-k8s: build k8s-apply db-up migrate
+	GITHUB_WEBHOOK_SECRET=secret STORE=postgres DATABASE_URL='$(DATABASE_URL)' \
+		EXECUTOR=kubernetes WORKER_IMAGE=$(WORKER_IMAGE) RUN_TOKEN_KEY=$(RUN_TOKEN_KEY) \
+		./$(BIN_DIR)/$(BINARY)
 
 clean:
 	rm -rf $(BIN_DIR)

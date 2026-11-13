@@ -169,6 +169,29 @@ func testDispatcher(t *testing.T, newStore func(t *testing.T) run.Store) {
 		waitStatus(t, s, r.ID, run.StatusRunning)
 	})
 
+	t.Run("started run is left running", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		a, b := create(t, s, newRun()), create(t, s, newRun())
+
+		// A Job executor: starts the run and returns, the result comes
+		// later from elsewhere. The dispatcher must not wait for it, nor
+		// finish the run: it goes on to the next one.
+		started := make(chan string, 2)
+		d := newDispatcher(s, dispatch.ExecutorFunc(func(_ context.Context, r run.Run) (run.Status, error) {
+			started <- r.ID
+			return run.StatusRunning, nil
+		}))
+		d.Poll = time.Hour
+		stop := start(t, d)
+
+		<-started
+		<-started
+		stop()
+		waitStatus(t, s, a.ID, run.StatusRunning)
+		waitStatus(t, s, b.ID, run.StatusRunning)
+	})
+
 	t.Run("run cancelled while executing stays cancelled", func(t *testing.T) {
 		t.Parallel()
 		s := newStore(t)

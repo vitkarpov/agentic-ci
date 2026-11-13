@@ -33,8 +33,8 @@ func (s *PostgresStore) GetByID(ctx context.Context, id string) (Run, error) {
 	}
 
 	r := Run{}
-	const q = "SELECT id, repo, commit_sha, status, created_at FROM runs WHERE id = $1"
-	err = s.pool.QueryRow(ctx, q, uid).Scan(&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt)
+	const q = "SELECT id, repo, commit_sha, status, created_at, result FROM runs WHERE id = $1"
+	err = s.pool.QueryRow(ctx, q, uid).Scan(&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &r.Result)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, ErrNotFound
 	}
@@ -203,17 +203,92 @@ func (s *PostgresStore) Transition(ctx context.Context, id string, from, to Stat
 		return nil
 	}
 
-	// Nothing updated: no such run, or it isn't in from. This read is only
-	// for the error: the status may have changed again since the UPDATE.
+	return s.notIn(ctx, uid, from)
+}
+
+// notIn explains why an UPDATE ... WHERE status = from of run uid updated
+// nothing: there is no such run, ErrNotFound, or it isn't in from,
+// ErrStatusConflict. This read is only for the error: the status may have
+// changed again since the UPDATE.
+func (s *PostgresStore) notIn(ctx context.Context, uid uuid.UUID, from Status) error {
 	var current Status
-	err = s.pool.QueryRow(ctx, "SELECT status FROM runs WHERE id = $1", uid).Scan(&current)
+	err := s.pool.QueryRow(ctx, "SELECT status FROM runs WHERE id = $1", uid).Scan(&current)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("transition run %s: read status: %w", id, err)
+		return fmt.Errorf("run %s: read status: %w", uid, err)
 	}
-	return fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, id, current, from)
+	return fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, uid, current, from)
+}
+
+// errNotRunning rolls back Finish's transaction when its UPDATE matched no
+// running run.
+var errNotRunning = errors.New("run not running")
+
+// Finish moves a running run to its final status and records the outcome in
+// one transaction, see Store.Finish.
+//
+// The UPDATE of the run goes first, with the same WHERE status = 'running'
+// as Transition: a concurrent Finish or Transition waits for its row lock,
+// then finds the run no longer running. So the checks are only replaced by
+// the call that won.
+func (s *PostgresStore) Finish(ctx context.Context, id string, o Outcome) error {
+	if err := o.validate(); err != nil {
+		return err
+	}
+	uid, err := uuid.Parse(id)
+	if err != nil {
+		return ErrNotFound
+	}
+
+	const qRun = `
+    UPDATE runs
+    SET status      = $2::text,
+        updated_at  = now(),
+        finished_at = now(),
+        result      = $3
+    WHERE id = $1 AND status = 'running'`
+	const qDelete = "DELETE FROM checks WHERE run_id = $1"
+	// finished_at only for a terminal check status, see the CHECK on checks.
+	const qCheck = `
+    INSERT INTO checks (run_id, name, status, finished_at)
+    VALUES ($1, $2, $3, CASE WHEN $4::bool THEN now() END)`
+
+	// A nil json.RawMessage must be NULL, not the JSON null.
+	var result any
+	if o.Result != nil {
+		result = []byte(o.Result)
+	}
+
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, qRun, uid, o.Status, result)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errNotRunning
+		}
+		if o.Checks == nil {
+			return nil
+		}
+		if _, err := tx.Exec(ctx, qDelete, uid); err != nil {
+			return err
+		}
+		for _, c := range o.Checks {
+			if _, err := tx.Exec(ctx, qCheck, uid, c.Name, c.Status, c.Status.Terminal()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(err, errNotRunning):
+		return s.notIn(ctx, uid, StatusRunning)
+	case err != nil:
+		return fmt.Errorf("finish run %s: %w", id, err)
+	}
+	return nil
 }
 
 // Claim leases the oldest queued run, see Store.Claim.

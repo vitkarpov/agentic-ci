@@ -35,9 +35,10 @@ const (
 	stubDelay = 2 * time.Second
 	// With Jobs, the lease outlives the Job's activeDeadlineSeconds by this
 	// much: Kubernetes ends the Job before the run stops being ours, and
-	// there's time left to read the verdict and record it.
+	// there's time left for the report or the watcher to finish it.
 	jobLeaseMargin = time.Minute
-	jobPoll        = 2 * time.Second
+	// How often the watcher looks at every Job again, changed or not.
+	jobResync = 5 * time.Minute
 )
 
 func main() {
@@ -67,7 +68,7 @@ func serve() error {
 	defer closeStore()
 	logger.Info("store opened", "store", cfg.Store)
 
-	srv := api.NewServer(store, logger, []byte(cfg.WebhookSecret))
+	srv := api.NewServer(store, logger, []byte(cfg.WebhookSecret), []byte(cfg.RunTokenKey))
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Routes(),
@@ -84,9 +85,18 @@ func serve() error {
 		stop()
 		dispatchers.Wait()
 	}()
-	executor, lease, err := newExecutor(cfg, logger)
+	executor, watcher, lease, err := newExecutor(cfg, store, logger)
 	if err != nil {
 		return err
+	}
+	// With Jobs: finishes runs whose Job ended without the worker's report.
+	// Waited for like the dispatchers.
+	if watcher != nil {
+		dispatchers.Go(func() {
+			if err := watcher.Run(ctx); err != nil {
+				logger.Error("job watcher", "error", err)
+			}
+		})
 	}
 	for i := range cfg.DispatchWorkers {
 		d := &dispatch.Dispatcher{
@@ -122,11 +132,12 @@ func serve() error {
 	return nil
 }
 
-// newExecutor returns the executor chosen by cfg.Executor and the lease its
-// runs need.
-func newExecutor(cfg config.Config, logger *slog.Logger) (dispatch.Executor, time.Duration, error) {
+// newExecutor returns the executor chosen by cfg.Executor, the lease its
+// runs need and, for Jobs, the watcher that finishes runs whose Job ended
+// without a report.
+func newExecutor(cfg config.Config, store run.Store, logger *slog.Logger) (dispatch.Executor, *jobs.Watcher, time.Duration, error) {
 	if cfg.Executor != config.ExecutorKubernetes {
-		return dispatch.Stub{Delay: stubDelay}, stubLease, nil
+		return dispatch.Stub{Delay: stubDelay}, nil, stubLease, nil
 	}
 
 	spec := jobs.Spec{
@@ -136,9 +147,11 @@ func newExecutor(cfg config.Config, logger *slog.Logger) (dispatch.Executor, tim
 		Timeout:          cfg.RunTimeout,
 		Resources:        jobs.DefaultResources(),
 		TTLAfterFinished: cfg.JobTTL,
+		ControlPlaneURL:  cfg.ControlPlaneURL,
+		TokenKey:         []byte(cfg.RunTokenKey),
 	}
 	if err := spec.Validate(); err != nil {
-		return nil, 0, fmt.Errorf("job spec: %w", err)
+		return nil, nil, 0, fmt.Errorf("job spec: %w", err)
 	}
 
 	// KUBECONFIG or ~/.kube/config when run on a laptop, the Pod's service
@@ -147,20 +160,28 @@ func newExecutor(cfg config.Config, logger *slog.Logger) (dispatch.Executor, tim
 		clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{},
 	).ClientConfig()
 	if err != nil {
-		return nil, 0, fmt.Errorf("kubernetes config: %w", err)
+		return nil, nil, 0, fmt.Errorf("kubernetes config: %w", err)
 	}
 	client, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
-		return nil, 0, fmt.Errorf("kubernetes client: %w", err)
+		return nil, nil, 0, fmt.Errorf("kubernetes client: %w", err)
 	}
-	logger.Info("kubernetes executor", "host", restCfg.Host, "namespace", spec.Namespace, "image", spec.Image)
+	logger.Info("kubernetes executor", "host", restCfg.Host, "namespace", spec.Namespace,
+		"image", spec.Image, "control_plane_url", spec.ControlPlaneURL)
 
-	return &jobs.Executor{
+	executor := &jobs.Executor{
 		Client: client,
 		Spec:   spec,
 		Logger: logger,
-		Poll:   jobPoll,
-	}, spec.ActiveDeadline() + jobLeaseMargin, nil
+	}
+	watcher := &jobs.Watcher{
+		Client:    client,
+		Namespace: spec.Namespace,
+		Store:     store,
+		Logger:    logger.With("component", "job-watcher"),
+		Resync:    jobResync,
+	}
+	return executor, watcher, spec.ActiveDeadline() + jobLeaseMargin, nil
 }
 
 // openStore returns the store chosen by cfg.Store and a function that

@@ -13,12 +13,15 @@ type Server struct {
 	store  run.Store
 	logger *slog.Logger
 	secret []byte
+	// runTokenKey checks the tokens of workers' results, see runtoken.
+	runTokenKey []byte
 }
 
-// NewServer returns a Server that keeps runs in store and verifies GitHub
-// webhook signatures with secret.
-func NewServer(store run.Store, logger *slog.Logger, secret []byte) *Server {
-	return &Server{store: store, logger: logger, secret: secret}
+// NewServer returns a Server that keeps runs in store, verifies GitHub
+// webhook signatures with secret and workers' result tokens with
+// runTokenKey. With an empty runTokenKey no result is accepted.
+func NewServer(store run.Store, logger *slog.Logger, secret, runTokenKey []byte) *Server {
+	return &Server{store: store, logger: logger, secret: secret, runTokenKey: runTokenKey}
 }
 
 // Routes returns the handler with all API endpoints registered.
@@ -27,6 +30,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("POST /runs", s.createRun)
 	mux.HandleFunc("GET /runs/{id}", s.getRun)
+	mux.HandleFunc("POST /runs/{id}/result", s.runResult)
 	mux.HandleFunc("POST /webhooks/github", s.githubHook)
 	return mux
 }

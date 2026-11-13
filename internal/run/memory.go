@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -59,9 +60,7 @@ func (s *MemoryStore) CreateFromDelivery(_ context.Context, d Delivery, r Run) (
 	defer s.mu.Unlock()
 
 	if runID, ok := s.deliveries[d.ID]; ok {
-		existing := s.runs[runID]
-		existing.Checks = cloneChecks(existing.Checks)
-		return existing, false, nil
+		return cloned(s.runs[runID]), false, nil
 	}
 	created, err := s.insertLocked(r)
 	if err != nil {
@@ -78,17 +77,14 @@ func prepare(r Run) (Run, error) {
 	if err != nil {
 		return Run{}, fmt.Errorf("%w %q: %w", ErrInvalidID, r.ID, err)
 	}
-	seen := make(map[string]bool, len(r.Checks))
-	for _, c := range r.Checks {
-		if seen[c.Name] {
-			return Run{}, fmt.Errorf("%w: %q", ErrDuplicateCheck, c.Name)
-		}
-		seen[c.Name] = true
+	if err := uniqueChecks(r.Checks); err != nil {
+		return Run{}, err
 	}
 	r.ID = id.String()
 	r.CreatedAt = r.CreatedAt.Truncate(time.Microsecond).UTC()
 	// Own copy: the caller's slice shares its backing array with r.Checks.
 	r.Checks = cloneChecks(r.Checks)
+	r.Result = slices.Clone(r.Result)
 	return r, nil
 }
 
@@ -99,8 +95,7 @@ func (s *MemoryStore) insertLocked(r Run) (Run, error) {
 		return Run{}, fmt.Errorf("%w: %s", ErrAlreadyExists, r.ID)
 	}
 	s.runs[r.ID] = r
-	r.Checks = cloneChecks(r.Checks)
-	return r, nil
+	return cloned(r), nil
 }
 
 // GetByID returns the run with the given ID, or ErrNotFound.
@@ -117,8 +112,7 @@ func (s *MemoryStore) GetByID(_ context.Context, id string) (Run, error) {
 	if !ok {
 		return Run{}, ErrNotFound
 	}
-	v.Checks = cloneChecks(v.Checks)
-	return v, nil
+	return cloned(v), nil
 }
 
 // Transition moves a run from one status to another if it's still in the
@@ -148,6 +142,36 @@ func (s *MemoryStore) Transition(_ context.Context, id string, from, to Status) 
 	return nil
 }
 
+// Finish moves a running run to its final status and records the outcome,
+// see Store.Finish. Under one lock, like Transition.
+func (s *MemoryStore) Finish(_ context.Context, id string, o Outcome) error {
+	if err := o.validate(); err != nil {
+		return err
+	}
+	uid, err := uuid.Parse(id)
+	if err != nil {
+		return ErrNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	r, ok := s.runs[uid.String()]
+	if !ok {
+		return ErrNotFound
+	}
+	if r.Status != StatusRunning {
+		return fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, r.ID, r.Status, StatusRunning)
+	}
+	r.Status = o.Status
+	if o.Checks != nil {
+		r.Checks = cloneChecks(o.Checks)
+	}
+	r.Result = slices.Clone(o.Result)
+	s.runs[r.ID] = r
+	return nil
+}
+
 // Claim leases the oldest queued run, see Store.Claim. Finding it and
 // moving it to running are under one lock, so two calls can't both find the
 // same run queued. A full scan is fine for a fake: Postgres uses the
@@ -173,7 +197,7 @@ func (s *MemoryStore) Claim(_ context.Context, d time.Duration) (Lease, bool, er
 	oldest.Status = StatusRunning
 	s.runs[oldest.ID] = oldest
 
-	oldest.Checks = cloneChecks(oldest.Checks)
+	oldest = cloned(oldest)
 	// Microseconds in UTC, like timestamptz.
 	expires := time.Now().Add(d).Truncate(time.Microsecond).UTC()
 	return Lease{Run: oldest, Expires: expires}, true, nil
@@ -187,6 +211,14 @@ func queuedBefore(a, b Run) bool {
 		return a.CreatedAt.Before(b.CreatedAt)
 	}
 	return a.ID < b.ID
+}
+
+// cloned returns r with its own copies of Checks and Result: the caller may
+// change them without changing the stored run.
+func cloned(r Run) Run {
+	r.Checks = cloneChecks(r.Checks)
+	r.Result = slices.Clone(r.Result)
+	return r
 }
 
 // cloneChecks returns a copy of checks that is never nil, unlike

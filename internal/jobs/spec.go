@@ -6,6 +6,8 @@ package jobs
 import (
 	"fmt"
 	"math"
+	"net/url"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -14,6 +16,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/vitkarpov/agentic-ci/internal/run"
+	"github.com/vitkarpov/agentic-ci/internal/runtoken"
+	"github.com/vitkarpov/agentic-ci/internal/worker"
 )
 
 // Labels on every Job and its Pod.
@@ -37,6 +41,11 @@ type Spec struct {
 	// TTLAfterFinished is how long a finished Job and its Pod are kept
 	// before Kubernetes deletes them.
 	TTLAfterFinished time.Duration
+	// ControlPlaneURL is where the worker reaches the control plane from
+	// the Pod, to POST the result to /runs/{id}/result.
+	ControlPlaneURL string
+	// TokenKey signs the run token the worker reports with, see runtoken.
+	TokenKey []byte
 }
 
 // DeadlineMargin is added to Spec.Timeout for activeDeadlineSeconds: image
@@ -127,7 +136,13 @@ func (s Spec) podSpec(r run.Run) corev1.PodSpec {
 				"-commit=" + r.Commit,
 				"-timeout=" + s.Timeout.String(),
 				"-status-file=" + corev1.TerminationMessagePathDefault,
+				"-result-url=" + s.ResultURL(r.ID),
 			},
+			// A literal, not a Secret: there are no Secrets in this
+			// namespace on purpose (deploy/k8s/policy.yaml). It's readable by
+			// whoever can read Jobs here, which is the control plane and
+			// admins, and it's only good for this run while it runs.
+			Env:       []corev1.EnvVar{{Name: worker.TokenEnv, Value: runtoken.New(s.TokenKey, r.ID)}},
 			Resources: s.Resources,
 			SecurityContext: &corev1.SecurityContext{
 				AllowPrivilegeEscalation: ptr(false),
@@ -137,6 +152,11 @@ func (s Spec) podSpec(r run.Run) corev1.PodSpec {
 			TerminationMessagePolicy: corev1.TerminationMessageReadFile,
 		}},
 	}
+}
+
+// ResultURL is where the worker of run id reports its result.
+func (s Spec) ResultURL(id string) string {
+	return strings.TrimSuffix(s.ControlPlaneURL, "/") + "/runs/" + id + "/result"
 }
 
 // Validate reports whether s can produce a valid Job.
@@ -152,6 +172,12 @@ func (s Spec) Validate() error {
 		return fmt.Errorf("timeout %s: must be at least 1s", s.Timeout)
 	case s.TTLAfterFinished < 0 || s.TTLAfterFinished/time.Second > math.MaxInt32:
 		return fmt.Errorf("TTL after finished %s: must be between 0 and %d s", s.TTLAfterFinished, math.MaxInt32)
+	case len(s.TokenKey) < runtoken.MinKeyLen:
+		return fmt.Errorf("token key: must be at least %d bytes", runtoken.MinKeyLen)
+	}
+	u, err := url.Parse(s.ControlPlaneURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("control plane URL %q: want http(s)://host[:port]", s.ControlPlaneURL)
 	}
 	return nil
 }

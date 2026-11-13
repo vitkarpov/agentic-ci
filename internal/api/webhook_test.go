@@ -21,9 +21,19 @@ func sign(secret, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
+// prEvent is a pull_request event for the GitHub repo owner/name, or with
+// no clone URL if repo is empty.
 func prEvent(action, repo, sha string) string {
-	return fmt.Sprintf(`{"action":%q,"pull_request":{"head":{"sha":%q}},"repository":{"full_name":%q}}`,
-		action, sha, repo)
+	cloneURL := ""
+	if repo != "" {
+		cloneURL = cloneURLOf(repo)
+	}
+	return fmt.Sprintf(`{"action":%q,"pull_request":{"head":{"sha":%q}},"repository":{"full_name":%q,"clone_url":%q}}`,
+		action, sha, repo, cloneURL)
+}
+
+func cloneURLOf(repo string) string {
+	return "https://github.com/" + repo + ".git"
 }
 
 // countingStore wraps a Store and counts calls that may create a run, so
@@ -247,8 +257,8 @@ func TestGitHubHook(t *testing.T) {
 			}
 
 			got := decodeRun(t, rec)
-			if got.Repo != "acme/app" || got.Commit != "abc123" {
-				t.Errorf("Repo, Commit = %q, %q, want %q, %q", got.Repo, got.Commit, "acme/app", "abc123")
+			if got.Repo != cloneURLOf("acme/app") || got.Commit != "abc123" {
+				t.Errorf("Repo, Commit = %q, %q, want %q, %q", got.Repo, got.Commit, cloneURLOf("acme/app"), "abc123")
 			}
 			if got.Status != run.StatusQueued {
 				t.Errorf("Status = %q, want %q", got.Status, run.StatusQueued)

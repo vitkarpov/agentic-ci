@@ -6,6 +6,11 @@
 // there is no verdict: bad arguments, the commit couldn't be fetched, the
 // deadline or SIGTERM. The JSON is printed in every case but bad arguments.
 //
+// With -result-url the result is also POSTed there, with the run token from
+// $AGENTIC_CI_RUN_TOKEN: that's how the control plane gets it from a Job.
+// Failing to deliver it doesn't change the exit code: the status is in the
+// -status-file too.
+//
 //	worker -repo https://github.com/google/uuid -commit 0f11ee69...
 package main
 
@@ -15,6 +20,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -32,6 +38,11 @@ const (
 	exitUsage     = 2 // bad arguments, no JSON
 )
 
+// reportTimeout is how long delivering the result may take, retries
+// included. Within the Pod's grace period after SIGTERM (10 s), so that the
+// JSON still gets printed and the termination message written.
+const reportTimeout = 8 * time.Second
+
 func main() {
 	os.Exit(run())
 }
@@ -41,12 +52,14 @@ func run() int {
 		opts       worker.Options
 		timeout    time.Duration
 		statusFile string
+		resultURL  string
 	)
 	flag.StringVar(&opts.Repo, "repo", "", "repository URL, https")
 	flag.StringVar(&opts.Commit, "commit", "", "full SHA-1 of the commit to check")
 	flag.StringVar(&opts.Dir, "dir", "", "empty directory to check out into (default: a new temporary directory)")
 	flag.DurationVar(&timeout, "timeout", 10*time.Minute, "deadline for all the steps")
 	flag.StringVar(&statusFile, "status-file", "", "file to write the overall status to, e.g. /dev/termination-log (default: none)")
+	flag.StringVar(&resultURL, "result-url", "", "URL to POST the result to, with the token from $"+worker.TokenEnv+" (default: none)")
 	flag.IntVar(&opts.MaxOutput, "max-output", worker.DefaultMaxOutput, "bytes of output kept per step, the last ones")
 	flag.Parse()
 
@@ -72,6 +85,17 @@ func run() int {
 	}
 	opts.Logger = logger
 
+	// Before any command runs: the code under check must not get the token.
+	token := os.Getenv(worker.TokenEnv)
+	if resultURL != "" && token == "" {
+		fmt.Fprintf(os.Stderr, "worker: -result-url needs $%s\n", worker.TokenEnv)
+		return exitUsage
+	}
+	if err := worker.HideFromChecks(); err != nil {
+		logger.Error("hide the run token", "error", err)
+		return exitNoVerdict
+	}
+
 	// SIGTERM is how Kubernetes stops the Pod: at activeDeadlineSeconds,
 	// on Job deletion, on node drain. Without a handler, as PID 1 we'd
 	// ignore it and lose everything to the SIGKILL 30 s later. With it, the
@@ -93,6 +117,9 @@ func run() int {
 			logger.Error("write status file", "error", err)
 		}
 	}
+	if resultURL != "" {
+		report(logger, resultURL, token, res)
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(res); err != nil {
 		logger.Error("write result", "error", err)
 		return exitNoVerdict
@@ -101,4 +128,22 @@ func run() int {
 		return exitNoVerdict
 	}
 	return exitVerdict
+}
+
+// report delivers res to the control plane. Not with ctx: after SIGTERM or
+// the deadline it's done, and that's exactly when the result matters.
+func report(logger *slog.Logger, url, token string, res worker.Result) {
+	ctx, cancel := context.WithTimeout(context.Background(), reportTimeout)
+	defer cancel()
+	r := &worker.Reporter{
+		URL:     url,
+		Token:   token,
+		Client:  &http.Client{Timeout: 3 * time.Second},
+		Backoff: 500 * time.Millisecond,
+	}
+	if err := r.Report(ctx, res); err != nil {
+		logger.Error("report result", "url", url, "error", err)
+		return
+	}
+	logger.Info("result reported", "url", url)
 }

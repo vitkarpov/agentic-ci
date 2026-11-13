@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/vitkarpov/agentic-ci/internal/runtoken"
 )
 
 // Stores the service can keep runs in, see Config.Store.
@@ -39,6 +41,15 @@ type Config struct {
 	WorkerAccount string        // WORKER_SERVICE_ACCOUNT, default "agentic-ci-worker"
 	RunTimeout    time.Duration // RUN_TIMEOUT, default 5m, the worker's -timeout
 	JobTTL        time.Duration // JOB_TTL, default 10m, ttlSecondsAfterFinished
+	// CONTROL_PLANE_URL, where workers report results, as seen from a Pod.
+	// The default is the host of a kind cluster on Docker Desktop, where
+	// make run-k8s runs the control plane; in the cluster (week 4), its
+	// Service.
+	ControlPlaneURL string
+	// RUN_TOKEN_KEY signs the run tokens workers report results with, see
+	// runtoken. Required with the Kubernetes executor, at least
+	// runtoken.MinKeyLen bytes. Without it no result is accepted.
+	RunTokenKey string
 }
 
 // Load reads Config from the environment. Unset or empty variables get their
@@ -55,6 +66,8 @@ func Load() (Config, error) {
 		WorkerAccount:   "agentic-ci-worker",
 		RunTimeout:      5 * time.Minute,
 		JobTTL:          10 * time.Minute,
+		ControlPlaneURL: "http://host.docker.internal:8080",
+		RunTokenKey:     os.Getenv("RUN_TOKEN_KEY"),
 		WebhookSecret:   os.Getenv("GITHUB_WEBHOOK_SECRET"),
 		Store:           os.Getenv("STORE"),
 		DatabaseURL:     os.Getenv("DATABASE_URL"),
@@ -108,6 +121,7 @@ func Load() (Config, error) {
 		"JOB_NAMESPACE":          &cfg.JobNamespace,
 		"WORKER_IMAGE":           &cfg.WorkerImage,
 		"WORKER_SERVICE_ACCOUNT": &cfg.WorkerAccount,
+		"CONTROL_PLANE_URL":      &cfg.ControlPlaneURL,
 	} {
 		if v := os.Getenv(name); v != "" {
 			*dst = v
@@ -118,6 +132,10 @@ func Load() (Config, error) {
 	}
 	if err := positiveDuration("JOB_TTL", &cfg.JobTTL); err != nil {
 		return Config{}, err
+	}
+	// Like the webhook secret: don't put it into the error.
+	if cfg.Executor == ExecutorKubernetes && len(cfg.RunTokenKey) < runtoken.MinKeyLen {
+		return Config{}, fmt.Errorf("RUN_TOKEN_KEY: required for EXECUTOR=%s, at least %d bytes", ExecutorKubernetes, runtoken.MinKeyLen)
 	}
 
 	// No default: a deploy that forgets STORE must not silently keep runs

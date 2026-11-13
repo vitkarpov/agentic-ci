@@ -3,7 +3,9 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 )
@@ -64,6 +66,48 @@ type Run struct {
 	Status    Status    `json:"status"`
 	CreatedAt time.Time `json:"created_at"`
 	Checks    []Check   `json:"checks"`
+	// Result is the worker's report of a finished run, as it sent it, or
+	// nil if there's none: the run isn't finished, or it ended without a
+	// report (the Job failed, was deleted). Postgres stores it as jsonb, so
+	// it comes back with the same content but not the same bytes.
+	Result json.RawMessage `json:"result,omitempty"`
+}
+
+// Outcome is how a run ended, see Store.Finish.
+type Outcome struct {
+	// Status is the run's final status, a terminal one.
+	Status Status
+	// Checks replace the run's checks, if not nil: the worker reports the
+	// steps it actually ran. Nil leaves the checks as they are.
+	Checks []Check
+	// Result is stored as Run.Result. Nil or valid JSON.
+	Result json.RawMessage
+}
+
+// validate checks what both stores check before touching a run.
+func (o Outcome) validate() error {
+	if !o.Status.Terminal() {
+		return fmt.Errorf("%w: running -> %s: not a final status", ErrInvalidTransition, o.Status)
+	}
+	if err := uniqueChecks(o.Checks); err != nil {
+		return err
+	}
+	if o.Result != nil && !json.Valid(o.Result) {
+		return errors.New("result is not valid JSON")
+	}
+	return nil
+}
+
+// uniqueChecks returns ErrDuplicateCheck if two checks share a name.
+func uniqueChecks(checks []Check) error {
+	seen := make(map[string]bool, len(checks))
+	for _, c := range checks {
+		if seen[c.Name] {
+			return fmt.Errorf("%w: %q", ErrDuplicateCheck, c.Name)
+		}
+		seen[c.Name] = true
+	}
+	return nil
 }
 
 // Lease is a worker's claim on a run: the run is running and belongs to the
@@ -157,4 +201,14 @@ type Store interface {
 	// other: each takes the oldest run nobody else is claiming. It returns
 	// ErrInvalidLease if d isn't positive.
 	Claim(ctx context.Context, d time.Duration) (Lease, bool, error)
+
+	// Finish moves the running run with the given ID to o.Status and
+	// records o, atomically: either all of it is stored or nothing is. Like
+	// Transition from StatusRunning, it's a compare-and-swap: of concurrent
+	// calls, exactly one succeeds.
+	//
+	// It returns ErrInvalidTransition if o.Status isn't terminal,
+	// ErrDuplicateCheck if two of o.Checks share a name, ErrNotFound if there
+	// is no such run and ErrStatusConflict if it isn't running.
+	Finish(ctx context.Context, id string, o Outcome) error
 }

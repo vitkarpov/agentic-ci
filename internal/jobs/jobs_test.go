@@ -1,21 +1,20 @@
 package jobs_test
 
 import (
-	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"slices"
 	"testing"
 	"time"
 
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/vitkarpov/agentic-ci/internal/jobs"
 	"github.com/vitkarpov/agentic-ci/internal/run"
+	"github.com/vitkarpov/agentic-ci/internal/runtoken"
+	"github.com/vitkarpov/agentic-ci/internal/worker"
 )
 
 const ns = "runs"
@@ -28,6 +27,8 @@ func testSpec() jobs.Spec {
 		Timeout:          5 * time.Minute,
 		Resources:        jobs.DefaultResources(),
 		TTLAfterFinished: 10 * time.Minute,
+		ControlPlaneURL:  "http://cp:8080/",
+		TokenKey:         []byte("0123456789abcdef"),
 	}
 }
 
@@ -78,9 +79,14 @@ func TestJob(t *testing.T) {
 		"-commit=" + r.Commit,
 		"-timeout=5m0s",
 		"-status-file=/dev/termination-log",
+		"-result-url=http://cp:8080/runs/" + r.ID + "/result",
 	}
 	if !slices.Equal(c.Args, wantArgs) {
 		t.Errorf("args = %q, want %q", c.Args, wantArgs)
+	}
+	wantEnv := []corev1.EnvVar{{Name: worker.TokenEnv, Value: runtoken.New(testSpec().TokenKey, r.ID)}}
+	if !slices.Equal(c.Env, wantEnv) {
+		t.Errorf("env = %+v, want only the run token %+v", c.Env, wantEnv)
 	}
 	for _, res := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
 		if _, ok := c.Resources.Requests[res]; !ok {
@@ -108,6 +114,10 @@ func TestSpecValidate(t *testing.T) {
 		"no service account": func(s *jobs.Spec) { s.ServiceAccount = "" },
 		"sub-second timeout": func(s *jobs.Spec) { s.Timeout = time.Millisecond },
 		"negative ttl":       func(s *jobs.Spec) { s.TTLAfterFinished = -time.Second },
+		"no token key":       func(s *jobs.Spec) { s.TokenKey = nil },
+		"short token key":    func(s *jobs.Spec) { s.TokenKey = []byte("short") },
+		"no url":             func(s *jobs.Spec) { s.ControlPlaneURL = "" },
+		"url without scheme": func(s *jobs.Spec) { s.ControlPlaneURL = "cp:8080" },
 	} {
 		s := testSpec()
 		mutate(&s)
@@ -118,40 +128,20 @@ func TestSpecValidate(t *testing.T) {
 }
 
 func TestExecute(t *testing.T) {
-	tests := []struct {
-		name string
-		// finish moves the Job to its final state as Kubernetes would.
-		finish func(t *testing.T, c *fake.Clientset, job *batchv1.Job)
-		want   run.Status
-	}{
-		{"passed", completeWith("passed"), run.StatusSucceeded},
-		{"failed", completeWith("failed"), run.StatusFailed},
-		{"no verdict", completeWith(""), run.StatusFailed},
-		{"job failed", func(t *testing.T, c *fake.Clientset, job *batchv1.Job) {
-			setCondition(t, c, job, batchv1.JobFailed, "DeadlineExceeded")
-		}, run.StatusFailed},
+	c := fake.NewClientset()
+	r := testRun()
+
+	// Starts the run and returns: the Job is created, nothing waits for it.
+	got, err := newExecutor(c).Execute(t.Context(), r)
+	if err != nil || got != run.StatusRunning {
+		t.Fatalf("Execute() = %q, %v, want running, nil", got, err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			c := fake.NewClientset()
-			e := newExecutor(c)
-			r := testRun()
-
-			got := make(chan result, 1)
-			go func() {
-				s, err := e.Execute(t.Context(), r)
-				got <- result{s, err}
-			}()
-
-			job := waitJob(t, c, jobs.JobName(r.ID))
-			tt.finish(t, c, job)
-
-			res := <-got
-			if res.err != nil || res.status != tt.want {
-				t.Errorf("Execute() = %q, %v, want %q", res.status, res.err, tt.want)
-			}
-		})
+	job, err := c.BatchV1().Jobs(ns).Get(t.Context(), jobs.JobName(r.ID), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	if job.Labels[jobs.LabelRunID] != r.ID {
+		t.Errorf("job labels = %v, want run id %s", job.Labels, r.ID)
 	}
 }
 
@@ -160,26 +150,13 @@ func TestExecuteExistingJob(t *testing.T) {
 	// again picks up the Job instead of creating a second one.
 	c := fake.NewClientset()
 	r := testRun()
-	job, err := c.BatchV1().Jobs(ns).Create(t.Context(), testSpec().Job(r), metav1.CreateOptions{})
-	if err != nil {
+	if _, err := c.BatchV1().Jobs(ns).Create(t.Context(), testSpec().Job(r), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	completeWith("passed")(t, c, job)
 
 	got, err := newExecutor(c).Execute(t.Context(), r)
-	if err != nil || got != run.StatusSucceeded {
-		t.Fatalf("Execute() = %q, %v, want succeeded", got, err)
-	}
-
-	creates := 0
-	for _, a := range c.Actions() {
-		if a.GetVerb() == "create" && a.GetResource().Resource == "jobs" {
-			creates++
-		}
-	}
-	// One by the test, one attempt by Execute that got AlreadyExists.
-	if creates != 2 {
-		t.Errorf("%d job creates, want 2", creates)
+	if err != nil || got != run.StatusRunning {
+		t.Fatalf("Execute() = %q, %v, want running, nil", got, err)
 	}
 	list, err := c.BatchV1().Jobs(ns).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
@@ -190,38 +167,18 @@ func TestExecuteExistingJob(t *testing.T) {
 	}
 }
 
-func TestExecuteContextEnds(t *testing.T) {
-	c := fake.NewClientset()
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-
-	_, err := newExecutor(c).Execute(ctx, testRun())
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Execute() error = %v, want deadline exceeded", err)
-	}
-}
-
-func TestExecuteJobDeleted(t *testing.T) {
+func TestExecuteForeignJob(t *testing.T) {
+	// A Job with our name but another run's label isn't ours to adopt.
 	c := fake.NewClientset()
 	r := testRun()
-	got := make(chan result, 1)
-	go func() {
-		s, err := newExecutor(c).Execute(t.Context(), r)
-		got <- result{s, err}
-	}()
-
-	job := waitJob(t, c, jobs.JobName(r.ID))
-	if err := c.BatchV1().Jobs(ns).Delete(t.Context(), job.Name, metav1.DeleteOptions{}); err != nil {
+	job := testSpec().Job(r)
+	job.Labels[jobs.LabelRunID] = "someone-else"
+	if _, err := c.BatchV1().Jobs(ns).Create(t.Context(), job, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := <-got; res.err == nil {
-		t.Fatalf("Execute() = %q, nil, want error", res.status)
+	if got, err := newExecutor(c).Execute(t.Context(), r); err == nil {
+		t.Fatalf("Execute() = %q, nil, want error", got)
 	}
-}
-
-type result struct {
-	status run.Status
-	err    error
 }
 
 func newExecutor(c *fake.Clientset) *jobs.Executor {
@@ -229,61 +186,5 @@ func newExecutor(c *fake.Clientset) *jobs.Executor {
 		Client: c,
 		Spec:   testSpec(),
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Poll:   5 * time.Millisecond,
-	}
-}
-
-func waitJob(t *testing.T, c *fake.Clientset, name string) *batchv1.Job {
-	t.Helper()
-	for range 200 {
-		job, err := c.BatchV1().Jobs(ns).Get(t.Context(), name, metav1.GetOptions{})
-		if err == nil {
-			return job
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("job %s not created", name)
-	return nil
-}
-
-// completeWith creates the Job's succeeded Pod with message as its
-// termination message and marks the Job complete.
-func completeWith(message string) func(*testing.T, *fake.Clientset, *batchv1.Job) {
-	return func(t *testing.T, c *fake.Clientset, job *batchv1.Job) {
-		t.Helper()
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      job.Name + "-abcde",
-				Namespace: ns,
-				Labels:    map[string]string{batchv1.JobNameLabel: job.Name},
-			},
-			Status: corev1.PodStatus{
-				Phase: corev1.PodSucceeded,
-				ContainerStatuses: []corev1.ContainerStatus{{
-					Name: "worker",
-					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-						ExitCode: 0,
-						Message:  message,
-					}},
-				}},
-			},
-		}
-		if _, err := c.CoreV1().Pods(ns).Create(t.Context(), pod, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		setCondition(t, c, job, batchv1.JobComplete, "")
-	}
-}
-
-func setCondition(t *testing.T, c *fake.Clientset, job *batchv1.Job, typ batchv1.JobConditionType, reason string) {
-	t.Helper()
-	job = job.DeepCopy()
-	job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{
-		Type:   typ,
-		Status: corev1.ConditionTrue,
-		Reason: reason,
-	})
-	if _, err := c.BatchV1().Jobs(ns).UpdateStatus(t.Context(), job, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
 	}
 }

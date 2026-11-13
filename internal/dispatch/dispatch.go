@@ -17,6 +17,10 @@ type Executor interface {
 	// when the run's lease does: past it, the run may already be another
 	// worker's. An error means the run couldn't be executed; the run is
 	// marked failed, unless ctx ended, see Dispatcher.
+	//
+	// StatusRunning means the run was started and will be finished by
+	// someone else, e.g. a Kubernetes Job reporting its result: the
+	// dispatcher leaves the run as it is and moves on.
 	Execute(ctx context.Context, r run.Run) (run.Status, error)
 }
 
@@ -91,6 +95,9 @@ func (d *Dispatcher) execute(ctx context.Context, r run.Run) {
 
 	status, err := d.Executor.Execute(ctx, r)
 	switch {
+	case err == nil && status == run.StatusRunning:
+		log.Info("run started", "duration", time.Since(start).Round(time.Millisecond).String())
+		return
 	case ctx.Err() != nil:
 		// The lease is over: the run is no longer surely ours to finish.
 		// Left running, it's the reaper's to requeue or time out.

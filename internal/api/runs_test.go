@@ -179,9 +179,12 @@ func assertErrorBody(t *testing.T, rec *httptest.ResponseRecorder) {
 	}
 }
 
-var testSecret = []byte("test-secret")
+var (
+	testSecret      = []byte("test-secret")
+	testRunTokenKey = []byte("test-run-token-key")
+)
 
 func newTestServer(t *testing.T, store run.Store) http.Handler {
 	t.Helper()
-	return api.NewServer(store, slog.New(slog.DiscardHandler), testSecret).Routes()
+	return api.NewServer(store, slog.New(slog.DiscardHandler), testSecret, testRunTokenKey).Routes()
 }

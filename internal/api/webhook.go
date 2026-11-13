@@ -21,7 +21,10 @@ type pullRequestEvent struct {
 		} `json:"head"`
 	} `json:"pull_request"`
 	Repository struct {
-		FullName string `json:"full_name"`
+		// What the worker fetches from, e.g.
+		// https://github.com/google/uuid.git. Not full_name, google/uuid:
+		// that's a name, not something git can fetch.
+		CloneURL string `json:"clone_url"`
 	} `json:"repository"`
 }
 
@@ -81,7 +84,7 @@ func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	if req.PullRequest.Head.SHA == "" || req.Repository.FullName == "" {
+	if req.PullRequest.Head.SHA == "" || req.Repository.CloneURL == "" {
 		s.writeError(w, http.StatusBadRequest, "invalid commit or repo")
 		return
 	}
@@ -93,7 +96,7 @@ func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	d := run.Delivery{ID: delivery, Event: event, Action: req.Action}
-	queued := newQueuedRun(req.Repository.FullName, req.PullRequest.Head.SHA)
+	queued := newQueuedRun(req.Repository.CloneURL, req.PullRequest.Head.SHA)
 	rn, created, err := s.store.CreateFromDelivery(r.Context(), d, queued)
 	if err != nil {
 		logger.Error("create run", "err", err, "run_id", queued.ID)

@@ -2,6 +2,7 @@
 package runtest
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -650,6 +651,171 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 			assertStatus(t, s, id, run.StatusRunning)
 		}
 	})
+
+	t.Run("finish records the outcome", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+		o := run.Outcome{
+			Status: run.StatusFailed,
+			Checks: []run.Check{
+				{Name: "checkout", Status: run.StatusSucceeded},
+				{Name: "test", Status: run.StatusFailed},
+			},
+			Result: json.RawMessage(`{"status":"failed","steps":[{"name":"test","exit_code":1}]}`),
+		}
+
+		if err := s.Finish(t.Context(), r.ID, o); err != nil {
+			t.Fatalf("Finish(%+v) error = %v", o, err)
+		}
+		want := r
+		want.Status, want.Checks, want.Result = o.Status, o.Checks, o.Result
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		assertSameRun(t, "GetByID after Finish", got, want)
+	})
+
+	t.Run("finish without checks or result keeps the checks", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+
+		if err := s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusTimedOut}); err != nil {
+			t.Fatalf("Finish(timed_out) error = %v", err)
+		}
+		want := r
+		want.Status = run.StatusTimedOut
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		assertSameRun(t, "GetByID after Finish", got, want)
+	})
+
+	t.Run("finish only a running run", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		finished := mustClaim(t, s)
+		queued := mustCreate(t, s)
+		if err := s.Finish(t.Context(), finished.ID, run.Outcome{Status: run.StatusSucceeded}); err != nil {
+			t.Fatalf("first Finish error = %v", err)
+		}
+
+		o := run.Outcome{Status: run.StatusFailed, Checks: []run.Check{}, Result: json.RawMessage(`{}`)}
+		for _, tt := range []struct {
+			id   string
+			want error
+			was  run.Status
+		}{
+			{queued.ID, run.ErrStatusConflict, run.StatusQueued},
+			{finished.ID, run.ErrStatusConflict, run.StatusSucceeded},
+		} {
+			before, err := s.GetByID(t.Context(), tt.id)
+			if err != nil {
+				t.Fatalf("GetByID(%q) error = %v", tt.id, err)
+			}
+			if err := s.Finish(t.Context(), tt.id, o); !errors.Is(err, tt.want) {
+				t.Errorf("Finish(%s run) error = %v, want %v", tt.was, err, tt.want)
+			}
+			after, err := s.GetByID(t.Context(), tt.id)
+			if err != nil {
+				t.Fatalf("GetByID(%q) error = %v", tt.id, err)
+			}
+			assertSameRun(t, "GetByID after failed Finish", after, before)
+		}
+
+		if err := s.Finish(t.Context(), uuid.Must(uuid.NewV7()).String(), o); !errors.Is(err, run.ErrNotFound) {
+			t.Errorf("Finish(missing run) error = %v, want %v", err, run.ErrNotFound)
+		}
+	})
+
+	t.Run("finish with an invalid outcome stores nothing", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+
+		for _, tt := range []struct {
+			name string
+			o    run.Outcome
+			want error
+		}{
+			{"not final", run.Outcome{Status: run.StatusQueued}, run.ErrInvalidTransition},
+			{"still running", run.Outcome{Status: run.StatusRunning}, run.ErrInvalidTransition},
+			{"duplicate check", run.Outcome{Status: run.StatusFailed, Checks: []run.Check{
+				{Name: "test", Status: run.StatusFailed},
+				{Name: "test", Status: run.StatusSucceeded},
+			}}, run.ErrDuplicateCheck},
+			{"invalid json", run.Outcome{Status: run.StatusFailed, Result: json.RawMessage(`{`)}, nil},
+		} {
+			err := s.Finish(t.Context(), r.ID, tt.o)
+			if err == nil || (tt.want != nil && !errors.Is(err, tt.want)) {
+				t.Errorf("%s: Finish(%+v) error = %v, want %v", tt.name, tt.o, err, tt.want)
+			}
+		}
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		assertSameRun(t, "GetByID after invalid Finish", got, r)
+	})
+
+	t.Run("concurrent finishes: one wins", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+
+		// The worker's report and the Job watcher racing, as it happens.
+		const n = 10
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				errs[i] = s.Finish(t.Context(), r.ID, run.Outcome{
+					Status: run.StatusSucceeded,
+					Checks: []run.Check{{Name: fmt.Sprintf("check-%d", i), Status: run.StatusSucceeded}},
+				})
+			})
+		}
+		wg.Wait()
+
+		winner := -1
+		for i, err := range errs {
+			switch {
+			case err == nil && winner >= 0:
+				t.Fatalf("Finish %d and %d both succeeded", winner, i)
+			case err == nil:
+				winner = i
+			case !errors.Is(err, run.ErrStatusConflict):
+				t.Errorf("Finish %d error = %v, want nil or %v", i, err, run.ErrStatusConflict)
+			}
+		}
+		if winner < 0 {
+			t.Fatal("no Finish succeeded")
+		}
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		// Only the winner's checks: the losers changed nothing.
+		want := []run.Check{{Name: fmt.Sprintf("check-%d", winner), Status: run.StatusSucceeded}}
+		if !slices.Equal(got.Checks, want) {
+			t.Errorf("checks = %+v, want the winner's %+v", got.Checks, want)
+		}
+	})
+}
+
+// mustClaim stores a new run and claims it: the run is running, as Finish
+// needs. Each subtest has its own store, so the claim takes this run.
+func mustClaim(t *testing.T, s run.Store) run.Run {
+	t.Helper()
+	r := mustCreate(t, s)
+	l, ok, err := s.Claim(t.Context(), time.Minute)
+	if err != nil || !ok || l.Run.ID != r.ID {
+		t.Fatalf("Claim() = %+v, %t, %v, want run %s", l.Run, ok, err, r.ID)
+	}
+	return l.Run
 }
 
 // mustCreate stores a new queued run and returns it.
@@ -723,11 +889,28 @@ func assertSameRun(t *testing.T, op string, got, want run.Run) {
 	if !slices.Equal(got.Checks, want.Checks) {
 		t.Errorf("%s: Checks = %+v, want %+v", op, got.Checks, want.Checks)
 	}
-	// Both compared above. Zeroed, the rest is safe for DeepEqual, which
-	// would compare time.Time by representation.
+	if !sameJSON(got.Result, want.Result) {
+		t.Errorf("%s: Result = %s, want %s", op, got.Result, want.Result)
+	}
+	// All compared above. Zeroed, the rest is safe for DeepEqual, which
+	// would compare time.Time by representation and JSON by bytes.
 	got.CreatedAt, want.CreatedAt = time.Time{}, time.Time{}
 	got.Checks, want.Checks = nil, nil
+	got.Result, want.Result = nil, nil
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("%s: run = %+v, want %+v", op, got, want)
 	}
+}
+
+// sameJSON reports whether a and b are both nil or the same JSON value: jsonb
+// reorders keys and drops whitespace.
+func sameJSON(a, b json.RawMessage) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	var va, vb any
+	if json.Unmarshal(a, &va) != nil || json.Unmarshal(b, &vb) != nil {
+		return false
+	}
+	return reflect.DeepEqual(va, vb)
 }

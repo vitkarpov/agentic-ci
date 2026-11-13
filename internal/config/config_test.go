@@ -34,6 +34,7 @@ func TestConfig(t *testing.T) {
 				WorkerAccount:   "agentic-ci-worker",
 				RunTimeout:      5 * time.Minute,
 				JobTTL:          10 * time.Minute,
+				ControlPlaneURL: "http://host.docker.internal:8080",
 			},
 		},
 		{
@@ -52,6 +53,8 @@ func TestConfig(t *testing.T) {
 				"WORKER_SERVICE_ACCOUNT": "w",
 				"RUN_TIMEOUT":            "1m",
 				"JOB_TTL":                "1h",
+				"CONTROL_PLANE_URL":      "http://cp.agentic-ci:8080",
+				"RUN_TOKEN_KEY":          "0123456789abcdef",
 			},
 			want: config.Config{
 				Addr:            ":8081",
@@ -67,6 +70,8 @@ func TestConfig(t *testing.T) {
 				WorkerAccount:   "w",
 				RunTimeout:      time.Minute,
 				JobTTL:          time.Hour,
+				ControlPlaneURL: "http://cp.agentic-ci:8080",
+				RunTokenKey:     "0123456789abcdef",
 			},
 		},
 		{
@@ -153,6 +158,7 @@ func TestConfig(t *testing.T) {
 				WorkerAccount:   "agentic-ci-worker",
 				RunTimeout:      5 * time.Minute,
 				JobTTL:          10 * time.Minute,
+				ControlPlaneURL: "http://host.docker.internal:8080",
 			},
 		},
 		{
@@ -179,6 +185,25 @@ func TestConfig(t *testing.T) {
 				"GITHUB_WEBHOOK_SECRET": "secret",
 				"STORE":                 "memory",
 				"EXECUTOR":              "docker",
+			},
+			wantErr: true,
+		},
+		{
+			name: "kubernetes without run token key",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
+				"EXECUTOR":              "kubernetes",
+			},
+			wantErr: true,
+		},
+		{
+			name: "kubernetes with a short run token key",
+			env: map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "secret",
+				"STORE":                 "memory",
+				"EXECUTOR":              "kubernetes",
+				"RUN_TOKEN_KEY":         "short",
 			},
 			wantErr: true,
 		},
@@ -210,7 +235,8 @@ func TestConfig(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, k := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "GITHUB_WEBHOOK_SECRET", "STORE", "DATABASE_URL", "DISPATCH_WORKERS",
-				"EXECUTOR", "JOB_NAMESPACE", "WORKER_IMAGE", "WORKER_SERVICE_ACCOUNT", "RUN_TIMEOUT", "JOB_TTL"} {
+				"EXECUTOR", "JOB_NAMESPACE", "WORKER_IMAGE", "WORKER_SERVICE_ACCOUNT", "RUN_TIMEOUT", "JOB_TTL",
+				"CONTROL_PLANE_URL", "RUN_TOKEN_KEY"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tt.env {
