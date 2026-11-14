@@ -1,0 +1,88 @@
+# Defaults are for the kind cluster from make cluster-up; make deploy sets the
+# image digests of the last push.
+
+controlPlane:
+  # false: only the runs namespace, RBAC and policies, for a control plane
+  # running outside the cluster (make run-k8s).
+  enabled: true
+  replicas: 1
+  image:
+    repository: localhost:5001/agentic-ci-control-plane
+    # A digest wins over a tag; without both, the chart's appVersion.
+    tag: ""
+    digest: ""
+  # Goroutines claiming queued runs; each starts Jobs, it doesn't wait for them.
+  dispatchWorkers: 2
+  logLevel: info
+  service:
+    port: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+# The image and settings of the Jobs the control plane creates.
+worker:
+  image:
+    # Also what the admission policy allows: Jobs from the control plane may
+    # only run this repository.
+    repository: localhost:5001/agentic-ci-worker
+    tag: dev
+    digest: ""
+  runTimeout: 5m
+  jobTTL: 10m
+
+runs:
+  namespace: agentic-ci-runs
+  # All checks together: a burst of webhooks can't take the whole node.
+  quota:
+    requests.cpu: "4"
+    requests.memory: 4Gi
+    limits.cpu: "8"
+    limits.memory: 8Gi
+    limits.ephemeral-storage: 20Gi
+    count/jobs.batch: "50"
+  # Checks reach DNS, the control plane and the internet on 443, nothing
+  # else: not the cluster API, not other Pods, not the node or the LAN.
+  networkPolicy:
+    enabled: true
+    # Never reachable by checks, even on 443.
+    deniedCIDRs:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 169.254.0.0/16 # cloud metadata endpoints
+
+# GITHUB_WEBHOOK_SECRET, RUN_TOKEN_KEY and DATABASE_URL for the control plane.
+secrets:
+  # A Secret in the release namespace with those three keys; the values below
+  # are then ignored.
+  existingSecret: ""
+  # Empty: generated on install and kept on upgrades.
+  webhookSecret: ""
+  runTokenKey: ""
+
+# Used when postgres.enabled is false (and there's no existingSecret).
+databaseURL: ""
+
+# A single Postgres for local development: no backups, no replicas, no
+# tuning. Its volume outlives helm uninstall (StatefulSet PVCs aren't
+# deleted); kubectl delete pvc to start over.
+postgres:
+  enabled: true
+  image: postgres:17
+  storage: 1Gi
+  user: agentic
+  database: agentic_ci
+  # Empty: generated on install and kept on upgrades. Postgres reads it only
+  # when it initialises an empty volume: changing it later doesn't change the
+  # database's password.
+  password: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi

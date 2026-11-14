@@ -1,0 +1,12 @@
+{{- if .Values.controlPlane.enabled }}
+Control plane: {{ include "agentic-ci.controlPlane" . }}.{{ .Release.Namespace }}, runs in {{ .Values.runs.namespace }}.
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "agentic-ci.controlPlane" . }} 8080:{{ .Values.controlPlane.service.port }}
+  curl -XPOST localhost:8080/runs -d '{"repo":"https://github.com/google/uuid","commit":"0f11ee6918f41a04c201eceeadf612a377bc7fbc"}'
+
+Webhook secret:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "agentic-ci.secret" . }} -o jsonpath='{.data.GITHUB_WEBHOOK_SECRET}' | base64 -d
+{{- else }}
+Runs namespace {{ .Values.runs.namespace }} with RBAC and policies; no control plane in the cluster.
+It expects one outside, as {{ include "agentic-ci.controlPlaneUser" . }} or with your own credentials.
+{{- end }}

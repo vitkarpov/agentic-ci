@@ -42,7 +42,11 @@ const (
 )
 
 func main() {
-	if err := serve(); err != nil {
+	cmd := serve
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		cmd = migrate
+	}
+	if err := cmd(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

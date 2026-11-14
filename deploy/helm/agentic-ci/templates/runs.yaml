@@ -1,53 +1,37 @@
-# Where checks run, and who may do what there.
-#   kubectl apply -f deploy/k8s/runs.yaml
-#
-# agentic-ci-runs holds the Jobs, nothing else: the checked code is untrusted.
-# agentic-ci is where the control plane will run (week 4); its service account
-# may only manage Jobs in agentic-ci-runs.
+# Where checks run, and who may do what there. runs.namespace holds the Jobs,
+# nothing else: the checked code is untrusted.
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: agentic-ci-runs
+  name: {{ .Values.runs.namespace }}
   labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
     # Pod Security Admission rejects any Pod that could run as root, add
     # capabilities or escalate privileges, whoever creates it.
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/warn: restricted
 ---
 apiVersion: v1
-kind: Namespace
-metadata:
-  name: agentic-ci
----
-# All checks together: a burst of webhooks can't take the whole node.
-apiVersion: v1
 kind: ResourceQuota
 metadata:
   name: checks
-  namespace: agentic-ci-runs
+  namespace: {{ .Values.runs.namespace }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
 spec:
   hard:
-    requests.cpu: "4"
-    requests.memory: 4Gi
-    limits.cpu: "8"
-    limits.memory: 8Gi
-    limits.ephemeral-storage: 20Gi
-    count/jobs.batch: "50"
+    {{- toYaml .Values.runs.quota | nindent 4 }}
 ---
 # The worker's identity. No Role is bound to it, and Jobs don't mount its
 # token: the checked code gets nothing from the cluster API.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: agentic-ci-worker
-  namespace: agentic-ci-runs
+  name: {{ include "agentic-ci.worker" . }}
+  namespace: {{ .Values.runs.namespace }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
 automountServiceAccountToken: false
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: agentic-ci-control-plane
-  namespace: agentic-ci
 ---
 # What the control plane does with Jobs: create one per run, watch it, read
 # the verdict from its Pod, delete it on cancel. No secrets, no other
@@ -55,8 +39,10 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: agentic-ci-dispatcher
-  namespace: agentic-ci-runs
+  name: {{ include "agentic-ci.fullname" . }}-dispatcher
+  namespace: {{ .Values.runs.namespace }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
@@ -71,13 +57,15 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: agentic-ci-dispatcher
-  namespace: agentic-ci-runs
+  name: {{ include "agentic-ci.fullname" . }}-dispatcher
+  namespace: {{ .Values.runs.namespace }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: agentic-ci-control-plane
-    namespace: agentic-ci
+    name: {{ include "agentic-ci.controlPlane" . }}
+    namespace: {{ .Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: agentic-ci-dispatcher
+  name: {{ include "agentic-ci.fullname" . }}-dispatcher

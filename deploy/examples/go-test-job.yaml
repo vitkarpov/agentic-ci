@@ -1,5 +1,5 @@
 # One check run by hand: clone a public repo at a fixed commit, run go test.
-#   kubectl apply -f deploy/k8s/runs.yaml
+#   make k8s-apply   # or make deploy
 #   kubectl create -f deploy/examples/go-test-job.yaml
 # create, not apply: generateName gives every run its own Job.
 apiVersion: batch/v1

@@ -1,0 +1,95 @@
+{{- if and .Values.controlPlane.enabled .Values.postgres.enabled }}
+{{- $name := include "agentic-ci.postgres" . }}
+{{- $pg := .Values.postgres }}
+{{- $selector := dict "app.kubernetes.io/name" "agentic-ci-postgres" "app.kubernetes.io/instance" .Release.Name }}
+# Postgres for local development, see values.yaml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- toYaml $selector | nindent 4 }}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
+    {{- toYaml $selector | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agentic-ci.labels" . | nindent 8 }}
+        {{- toYaml $selector | nindent 8 }}
+    spec:
+      # The official image starts as root to fix the data directory's owner
+      # and then drops to the postgres user (999); with fsGroup the volume
+      # is already its, and it can start as 999 right away.
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: {{ $pg.image }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: {{ $pg.user | quote }}
+            - name: POSTGRES_DB
+              value: {{ $pg.database | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agentic-ci.secret" . }}
+                  key: POSTGRES_PASSWORD
+            # A subdirectory: initdb refuses a non-empty directory, and a
+            # fresh volume can have lost+found in it.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", {{ $pg.user | quote }}, "-d", {{ $pg.database | quote }}]
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml $pg.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+      volumes:
+        - name: run
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ $pg.storage }}
+{{- end }}

@@ -1,5 +1,6 @@
-# What may exist in agentic-ci-runs, enforced by the API server.
-#   kubectl apply -f deploy/k8s/policy.yaml
+{{- $fullname := include "agentic-ci.fullname" . }}
+{{- $repo := .Values.worker.image.repository }}
+# What may exist in runs.namespace, enforced by the API server.
 #
 # RBAC lets the control plane create Jobs, and a Job's Pod template can mount
 # any Secret and use any ServiceAccount of its namespace: RBAC checks who
@@ -12,7 +13,9 @@
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: agentic-ci-check-jobs
+  name: {{ $fullname }}-check-jobs
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -26,7 +29,7 @@ spec:
   matchConditions:
     - name: control-plane
       expression: >-
-        request.userInfo.username == 'system:serviceaccount:agentic-ci:agentic-ci-control-plane'
+        request.userInfo.username == {{ include "agentic-ci.controlPlaneUser" . | squote }}
   variables:
     - name: pod
       expression: object.spec.template.spec
@@ -37,8 +40,8 @@ spec:
   validations:
     - expression: >-
         has(variables.pod.serviceAccountName) &&
-        variables.pod.serviceAccountName == 'agentic-ci-worker'
-      message: "checks run as the agentic-ci-worker service account"
+        variables.pod.serviceAccountName == {{ include "agentic-ci.worker" . | squote }}
+      message: "checks run as the {{ include "agentic-ci.worker" . }} service account"
     - expression: >-
         has(variables.pod.automountServiceAccountToken) &&
         variables.pod.automountServiceAccountToken == false
@@ -54,35 +57,38 @@ spec:
           (!has(c.env) || c.env.all(e, !has(e.valueFrom))))
       message: "checks may only have literal env values: no envFrom, no valueFrom"
     # Otherwise the control plane could run any image with the worker's
-    # setup. Only from our registry: a bare agentic-ci-worker would resolve
-    # to docker.io/library/agentic-ci-worker, which anyone can claim.
-    # Week 4 day 2: the registry comes from the Helm values.
+    # setup. A full repository with its registry: a bare name would resolve
+    # to Docker Hub, where anyone can claim it.
     - expression: >-
         variables.containers.all(c,
-          c.image.startsWith('localhost:5001/agentic-ci-worker:') ||
-          c.image.startsWith('localhost:5001/agentic-ci-worker@'))
-      message: "checks run the agentic-ci-worker image from localhost:5001"
+          c.image.startsWith({{ printf "%s:" $repo | squote }}) ||
+          c.image.startsWith({{ printf "%s@" $repo | squote }}))
+      message: "checks run the {{ $repo }} image"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: agentic-ci-check-jobs
+  name: {{ $fullname }}-check-jobs
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
 spec:
-  policyName: agentic-ci-check-jobs
+  policyName: {{ $fullname }}-check-jobs
   validationActions: [Deny]
   matchResources:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: agentic-ci-runs
+        kubernetes.io/metadata.name: {{ .Values.runs.namespace }}
 ---
-# Nothing in agentic-ci-runs is worth stealing, and it stays that way: whoever
+# Nothing in runs.namespace is worth stealing, and it stays that way: whoever
 # can create Jobs there can read every Secret there. This applies to
 # everyone, cluster-admin included; the control plane's own secrets live in
-# agentic-ci.
+# the release namespace.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: agentic-ci-runs-no-secrets
+  name: {{ $fullname }}-runs-no-secrets
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -93,16 +99,18 @@ spec:
         resources: ["secrets"]
   validations:
     - expression: "false"
-      message: "no secrets in agentic-ci-runs: any Job there could mount them"
+      message: "no secrets in {{ .Values.runs.namespace }}: any Job there could mount them"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: agentic-ci-runs-no-secrets
+  name: {{ $fullname }}-runs-no-secrets
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
 spec:
-  policyName: agentic-ci-runs-no-secrets
+  policyName: {{ $fullname }}-runs-no-secrets
   validationActions: [Deny]
   matchResources:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: agentic-ci-runs
+        kubernetes.io/metadata.name: {{ .Values.runs.namespace }}

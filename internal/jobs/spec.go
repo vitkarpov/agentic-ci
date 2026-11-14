@@ -140,7 +140,7 @@ func (s Spec) podSpec(r run.Run) corev1.PodSpec {
 				"-result-url=" + s.ResultURL(r.ID),
 			},
 			// A literal, not a Secret: there are no Secrets in this
-			// namespace on purpose (deploy/k8s/policy.yaml). It's readable by
+			// namespace on purpose (the chart's templates/policy.yaml). It's readable by
 			// whoever can read Jobs here, which is the control plane and
 			// admins, and it's only good for this run while it runs.
 			Env:       []corev1.EnvVar{{Name: worker.TokenEnv, Value: runtoken.New(s.TokenKey, r.ID)}},

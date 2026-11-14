@@ -1,0 +1,11 @@
+apiVersion: v2
+name: agentic-ci
+description: >-
+  Agentic CI: a control plane that turns GitHub webhooks into checks run as
+  Kubernetes Jobs, the namespace those Jobs run in, and Postgres for local
+  development.
+type: application
+version: 0.1.0
+# The image tag used when controlPlane.image has neither tag nor digest.
+appVersion: dev
+kubeVersion: ">=1.30.0-0" # ValidatingAdmissionPolicy is GA in 1.30

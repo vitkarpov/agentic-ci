@@ -1,7 +1,7 @@
 # The worker as a Job: same check as go-test-job.yaml, but build, lint and
 # test, with the result as JSON on stdout.
 #   make cluster-up worker-push
-#   kubectl apply -f deploy/k8s/runs.yaml
+#   make k8s-apply   # or make deploy
 #   kubectl create -f deploy/examples/worker-job.yaml
 apiVersion: batch/v1
 kind: Job

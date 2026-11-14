@@ -21,11 +21,19 @@ IMAGES_DIR := $(BIN_DIR)/images
 # Empty: the last pushed worker, $(IMAGES_DIR)/worker.
 WORKER_IMAGE ?=
 
+CHART := deploy/helm/agentic-ci
+HELM_RELEASE := agentic-ci
+HELM_NAMESPACE := agentic-ci
+# Recipe snippet: --set-string flags for an image from its $(IMAGES_DIR) file.
+# $(call image-values,<values key>,<image name>)
+image-values = ref=$$(cat $(IMAGES_DIR)/$(2)) && \
+	set -- "$$@" --set-string $(1).repository="$${ref%@*}" --set-string $(1).digest="$${ref\#*@}"
+
 .PHONY: build build-worker test test-integration run run-memory clean cover lint fmt \
 	db-up db-down db-reset psql \
 	migrate migrate-down migrate-status migrate-new \
 	cluster-up cluster-down images worker-push control-plane-push \
-	k8s-apply run-k8s
+	k8s-apply run-k8s helm-lint deploy undeploy port-forward
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
@@ -115,10 +123,34 @@ worker-push:
 control-plane-push:
 	$(call push-image,control-plane,$(CONTROL_PLANE_REPO),deploy/control-plane/Dockerfile)
 
-# Namespaces, quota, service accounts, RBAC and admission policies for the
-# checks.
+helm-lint:
+	helm lint --strict $(CHART)
+
+# The whole system into the current kubectl context (make cluster-up first):
+# control plane, Postgres, the runs namespace with RBAC and policies. Images
+# by digest: nothing changed, nothing restarts; run it again and it's a
+# no-op.
+deploy: images
+	@set --; $(call image-values,controlPlane.image,control-plane) && \
+		$(call image-values,worker.image,worker) && \
+		set -x && helm upgrade --install $(HELM_RELEASE) $(CHART) \
+			--namespace $(HELM_NAMESPACE) --create-namespace \
+			--wait --timeout 5m "$$@"
+
+# Postgres' volume stays (StatefulSet PVCs aren't deleted with the release).
+undeploy:
+	helm uninstall $(HELM_RELEASE) --namespace $(HELM_NAMESPACE) --wait
+
+port-forward:
+	kubectl -n $(HELM_NAMESPACE) port-forward svc/$(HELM_RELEASE)-control-plane 8080:80
+
+# Only the runs namespace, RBAC and policies, for the control plane on this
+# machine (run-k8s). Same release as deploy: switching between the two
+# removes the other's control plane, so two never dispatch at once.
 k8s-apply:
-	kubectl apply -f deploy/k8s/runs.yaml -f deploy/k8s/policy.yaml
+	helm upgrade --install $(HELM_RELEASE) $(CHART) \
+		--namespace $(HELM_NAMESPACE) --create-namespace --wait \
+		--set controlPlane.enabled=false --set runs.networkPolicy.enabled=false
 
 # Runs as Jobs in the current kubectl context, with your own credentials,
 # runs in Postgres. Workers report to the control plane on this machine:

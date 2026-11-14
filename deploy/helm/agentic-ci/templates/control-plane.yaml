@@ -1,0 +1,128 @@
+{{- $name := include "agentic-ci.controlPlane" . }}
+# The control plane's identity. Its RBAC is in runs.yaml: it may only manage
+# Jobs in runs.namespace. Exists even with controlPlane.enabled=false, so the
+# RoleBinding and the admission policy name a real account.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
+{{- if .Values.controlPlane.enabled }}
+{{- $cp := .Values.controlPlane }}
+{{- $selector := dict "app.kubernetes.io/name" "agentic-ci-control-plane" "app.kubernetes.io/instance" .Release.Name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
+    {{- toYaml $selector | nindent 4 }}
+spec:
+  replicas: {{ $cp.replicas }}
+  selector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agentic-ci.labels" . | nindent 8 }}
+        {{- toYaml $selector | nindent 8 }}
+      annotations:
+        # Restart on a changed secret value. Of the values, not of the
+        # Secret: its generated parts come from lookup, and helm template
+        # would hash fresh random ones every time.
+        checksum/secrets: {{ toJson (list .Values.secrets .Values.databaseURL .Values.postgres.password) | sha256sum }}
+    spec:
+      serviceAccountName: {{ $name }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      # Longer than SHUTDOWN_TIMEOUT (10s): in-flight requests finish and
+      # dispatchers hand back nothing half-done.
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        # Same image, other entrypoint: the migrations are embedded in the
+        # binary, so the schema always matches the code that's starting.
+        - name: migrate
+          image: {{ include "agentic-ci.image" (dict "image" $cp.image "default" .Chart.AppVersion) }}
+          imagePullPolicy: IfNotPresent
+          args: ["migrate"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agentic-ci.secret" . }}
+                  key: DATABASE_URL
+          securityContext:
+            {{- include "agentic-ci.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml $cp.resources | nindent 12 }}
+      containers:
+        - name: control-plane
+          image: {{ include "agentic-ci.image" (dict "image" $cp.image "default" .Chart.AppVersion) }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: STORE
+              value: postgres
+            - name: EXECUTOR
+              value: kubernetes
+            - name: LOG_LEVEL
+              value: {{ $cp.logLevel | quote }}
+            - name: DISPATCH_WORKERS
+              value: {{ $cp.dispatchWorkers | quote }}
+            - name: JOB_NAMESPACE
+              value: {{ .Values.runs.namespace }}
+            - name: WORKER_IMAGE
+              value: {{ include "agentic-ci.image" (dict "image" .Values.worker.image "default" .Chart.AppVersion) }}
+            - name: WORKER_SERVICE_ACCOUNT
+              value: {{ include "agentic-ci.worker" . }}
+            - name: RUN_TIMEOUT
+              value: {{ .Values.worker.runTimeout | quote }}
+            - name: JOB_TTL
+              value: {{ .Values.worker.jobTTL | quote }}
+            # Checks run in another namespace: the full name.
+            - name: CONTROL_PLANE_URL
+              value: http://{{ $name }}.{{ .Release.Namespace }}.svc.cluster.local:{{ $cp.service.port }}
+            {{- range list "GITHUB_WEBHOOK_SECRET" "RUN_TOKEN_KEY" "DATABASE_URL" }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agentic-ci.secret" $ }}
+                  key: {{ . }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 6
+          securityContext:
+            {{- include "agentic-ci.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml $cp.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- toYaml $selector | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $cp.service.port }}
+      targetPort: http
+{{- end }}

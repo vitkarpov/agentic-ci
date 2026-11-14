@@ -1,0 +1,58 @@
+{{- if .Values.runs.networkPolicy.enabled }}
+# Checks run untrusted code. Nothing connects to them, and they connect only
+# to what a check needs: DNS, the control plane (the report) and the internet
+# on 443 (git clone, the Go module proxy). Not the cluster API, other Pods,
+# the node, the LAN or cloud metadata.
+#
+# With controlPlane.enabled=false the control plane runs outside the cluster
+# (make run-k8s, CONTROL_PLANE_URL on the host): the report goes to a
+# private address that this policy denies. Off in that mode.
+{{- if not .Values.controlPlane.enabled }}
+{{- fail "runs.networkPolicy.enabled needs controlPlane.enabled: checks couldn't report to a control plane outside the cluster" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: checks
+  namespace: {{ .Values.runs.namespace }}
+  labels:
+    {{- include "agentic-ci.labels" . | nindent 4 }}
+spec:
+  # Every Pod: the namespace holds nothing but checks.
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The Pod's port, not the Service's: policies see traffic after the
+    # Service address is translated.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentic-ci-control-plane
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- toYaml .Values.runs.networkPolicy.deniedCIDRs | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 443
+{{- end }}
