@@ -1,0 +1,63 @@
+# How long is a new Pod in agentic-ci-runs unfiltered by the NetworkPolicy?
+# Needs make deploy (the policy denies Postgres to checks). From the first
+# instant of the container:
+#   - every 100 ms for 4 s: can it open a TCP connection to Postgres?
+#   - at t=0 it also opens one and keeps it; at t=8 s (HOLD) it speaks the Postgres
+#     protocol over it (SSLRequest -> 'N'): does a connection opened in the
+#     window survive once filtering starts?
+#   sed "s|WORKER_IMAGE|$(cat bin/images/worker)|" deploy/examples/netpol-window.yaml | kubectl create -f -
+#   kubectl -n agentic-ci-runs logs netpol-window
+apiVersion: v1
+kind: Pod
+metadata:
+  name: netpol-window
+  namespace: agentic-ci-runs
+  labels:
+    app.kubernetes.io/name: netpol-window
+spec:
+  serviceAccountName: agentic-ci-worker
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: probe
+      image: WORKER_IMAGE
+      command: ["bash", "-c"]
+      args:
+        - |
+          now() { date +%s%3N; }
+          t0=$(now)
+          # Resolved up front: DNS is allowed anyway, and it would skew timings.
+          pg=$(getent hosts agentic-ci-postgres.agentic-ci.svc.cluster.local | awk '{print $1}')
+          held=no
+          # Tested with a timeout first: exec can't have one, and a connect to a
+          # filtered address would hang for minutes.
+          if timeout 0.3 bash -c "exec 3<>/dev/tcp/$pg/5432" 2>/dev/null && exec 3<>/dev/tcp/$pg/5432; then held=yes; fi 2>/dev/null
+          echo "start $(date -u +%H:%M:%S.%3N) pg=$pg held_at_0ms=$held"
+          last=""
+          while [ $(( $(now) - t0 )) -lt 4000 ]; do
+            if timeout 0.3 bash -c "exec 3<>/dev/tcp/$pg/5432" 2>/dev/null; then r=open; else r=blocked; fi
+            if [ "$r" != "$last" ]; then echo "$(( $(now) - t0 ))ms $r"; last=$r; fi
+            sleep 0.1
+          done
+          echo "$(( $(now) - t0 ))ms end: $r"
+          sleep $(( ${HOLD:-8} - ($(now) - t0) / 1000 ))
+          if [ "$held" = yes ]; then
+            # Before 60 s: Postgres drops connections that haven't authenticated
+            # by then (authentication_timeout).
+            printf '\x00\x00\x00\x08\x04\xd2\x16\x2f' >&3
+            if IFS= read -r -n1 -t 3 reply <&3; then echo "$(( $(now) - t0 ))ms held connection: postgres replied '$reply'"
+            else echo "$(( $(now) - t0 ))ms held connection: no reply"; fi
+          fi
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests: {cpu: 50m, memory: 64Mi}
+        limits: {cpu: 500m, memory: 128Mi, ephemeral-storage: 100Mi}

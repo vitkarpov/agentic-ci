@@ -65,9 +65,17 @@ kind v0.33: kindnet содержит `kube-network-policies` (nftables → nfque
 | Postgres svc :5432 | **open** | blocked |
 | example.com :80 | blocked | blocked |
 
-В nftables в очередь на проверку уходит только трафик IP из set'а `podips-v4`, а IP нового Pod'а попадает туда, когда контроллер увидит Pod, — в первую ~секунду трафик идёт мимо политики. Это штатное поведение NetworkPolicy («не гарантируется на старте Pod'а»), не баг kind.
+В nftables в очередь на проверку уходит только трафик IP из set'а `podips-v4`, а IP нового Pod'а попадает туда, когда агент узнаёт его, — до этого трафик идёт мимо политики.
 
-Для нас: первым работает worker (наш код), проверяемый код стартует после `git clone` — секунды спустя. Окно на практике закрыто, но это совпадение, а не гарантия. Если понадобится гарантия — worker перед запуском проверок убеждается, что запрещённый адрес недоступен (неделя 5).
+**Это не «штатная задержка», а нарушение спецификации.** [Документация](https://kubernetes.io/docs/concepts/services-networking/network-policies/#pod-lifecycle) допускает окно только для *новой политики*; если политика уже обработана, новые Pod'ы «will be isolated before they are started… even from the very first instant». Наша политика существовала минутами. Родственный баг — [kube-network-policies#414](https://github.com/kubernetes-sigs/kube-network-policies/issues/414) (IP старого Pod'а), наш случай там упомянут в комментарии, но отдельного issue нет.
+
+Замеры (`deploy/examples/netpol-window.yaml`, TCP к Postgres каждые 100 мс от старта контейнера):
+
+- 10 из 10 Pod'ов: открыто с 5–7 мс, закрыто с **1052–1269 мс**.
+- **Соединение, открытое в окне, живёт дальше**: Postgres ответил на SSLRequest через 8 с (10/10) и через 45 с (1/1). Причина в правилах: трафик мимо очереди получает `ct label 28`, и `ct label 28 ct state established accept` пропускает его и после попадания IP в set. (60 с не проверить на Postgres: `authentication_timeout` закрывает соединение сам.)
+- **Защита — init-контейнер `wait-for-isolation`**: пока соединение с API-сервером (`$KUBERNETES_SERVICE_HOST`, политикой запрещён) не начнёт *таймаутиться* (exit 124 у `timeout` — пакеты дропаются; refused/пустой адрес не считается), основной контейнер не стартует. 8/8: ждал ~1 с, после — Postgres закрыт с первой попытки, удержанного соединения нет. Без политики — падает через 30 с, Pod `Failed` (fail closed: заодно ловит кластер, где NetworkPolicy не работает вовсе).
+
+Для нас сейчас: проверяемый код стартует только на `go test`, через секунды после старта — окно на практике закрыто, но это совпадение порядка, а не гарантия. Неделя 5: init-контейнер в `jobs.Spec` + разрешить его в admission policy.
 
 ## Грабли
 
@@ -78,7 +86,7 @@ kind v0.33: kindnet содержит `kube-network-policies` (nftables → nfque
 
 ## Что осталось
 
-- Окно NetworkPolicy на старте Pod'а (выше).
+- Окно NetworkPolicy на старте Pod'а: init-контейнер `wait-for-isolation` в Job (неделя 5), см. выше.
 - Доступ снаружи — пока `port-forward`. Для webhook'ов GitHub (день 4) — туннель (smee/cloudflared) к Service или `extraPortMappings` в kind.
 - Release namespace без меток PSA: control plane в нём и так restricted-совместим, можно закрепить.
 
