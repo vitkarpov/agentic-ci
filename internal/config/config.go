@@ -37,7 +37,7 @@ type Config struct {
 	// Used if Executor is ExecutorKubernetes. The cluster comes from
 	// KUBECONFIG or ~/.kube/config, or the in-cluster config.
 	JobNamespace  string        // JOB_NAMESPACE, default "agentic-ci-runs"
-	WorkerImage   string        // WORKER_IMAGE, default "agentic-ci-worker:dev"
+	WorkerImage   string        // WORKER_IMAGE, default "localhost:5001/agentic-ci-worker:dev"
 	WorkerAccount string        // WORKER_SERVICE_ACCOUNT, default "agentic-ci-worker"
 	RunTimeout    time.Duration // RUN_TIMEOUT, default 5m, the worker's -timeout
 	JobTTL        time.Duration // JOB_TTL, default 10m, ttlSecondsAfterFinished
@@ -62,7 +62,7 @@ func Load() (Config, error) {
 		DispatchWorkers: 1,
 		Executor:        ExecutorStub,
 		JobNamespace:    "agentic-ci-runs",
-		WorkerImage:     "agentic-ci-worker:dev",
+		WorkerImage:     "localhost:5001/agentic-ci-worker:dev",
 		WorkerAccount:   "agentic-ci-worker",
 		RunTimeout:      5 * time.Minute,
 		JobTTL:          10 * time.Minute,

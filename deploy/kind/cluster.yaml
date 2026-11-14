@@ -1,6 +1,14 @@
-# Local cluster for development: kind create cluster --config deploy/kind/cluster.yaml
+# Local cluster for development: make cluster-up (deploy/kind/cluster-up.sh).
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: agentic-ci
 nodes:
   - role: control-plane
+# containerd looks up registry hosts in /etc/containerd/certs.d/<host>/hosts.toml;
+# cluster-up.sh writes one there that maps localhost:5001 to the registry
+# container. Without config_path containerd ignores that directory, and it
+# can only be set at node start: an old cluster has to be recreated.
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"

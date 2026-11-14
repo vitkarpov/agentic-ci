@@ -10,12 +10,22 @@ export GOOSE_DBSTRING=$(DATABASE_URL)
 export GOOSE_MIGRATION_DIR=migrations
 
 KIND_CLUSTER := agentic-ci
-WORKER_IMAGE ?= agentic-ci-worker:dev
+REGISTRY_NAME := agentic-ci-registry
+REGISTRY := localhost:5001
+WORKER_REPO := $(REGISTRY)/agentic-ci-worker
+CONTROL_PLANE_REPO := $(REGISTRY)/agentic-ci-control-plane
+# Tags are for people; what runs is pinned by digest (see push-image).
+IMAGE_TAG ?= $(subst +,-,$(VERSION))
+# Digest references of the last push, one file per image.
+IMAGES_DIR := $(BIN_DIR)/images
+# Empty: the last pushed worker, $(IMAGES_DIR)/worker.
+WORKER_IMAGE ?=
 
 .PHONY: build build-worker test test-integration run run-memory clean cover lint fmt \
 	db-up db-down db-reset psql \
 	migrate migrate-down migrate-status migrate-new \
-	worker-image worker-load k8s-apply run-k8s
+	cluster-up cluster-down images worker-push control-plane-push \
+	k8s-apply run-k8s
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
@@ -73,13 +83,37 @@ migrate-new:
 	$(if $(name),,$(error usage: make migrate-new name=<name>))
 	go tool goose -s create $(name) sql
 
-worker-image:
-	docker build -f deploy/worker/Dockerfile --build-arg VERSION=$(VERSION) -t $(WORKER_IMAGE) .
+# kind cluster + local registry at $(REGISTRY). Idempotent.
+cluster-up:
+	KIND_CLUSTER=$(KIND_CLUSTER) REGISTRY_NAME=$(REGISTRY_NAME) \
+		REGISTRY_PORT=$(lastword $(subst :, ,$(REGISTRY))) deploy/kind/cluster-up.sh
 
-# kind nodes have their own containerd: an image built on the host is not
-# there until loaded.
-worker-load: worker-image
-	kind load docker-image --name $(KIND_CLUSTER) $(WORKER_IMAGE)
+# Everything in the cluster goes with it; so do the registry and its images.
+cluster-down:
+	kind delete cluster --name $(KIND_CLUSTER)
+	docker rm -f $(REGISTRY_NAME) >/dev/null 2>&1 || true
+	rm -rf $(IMAGES_DIR)
+
+# push-image,<name>,<repo>,<dockerfile>: build, push, and record the
+# repo@sha256:... reference in $(IMAGES_DIR)/<name>. A tag can be pushed
+# again with other contents (dirty tree, same VERSION) and nodes keep the
+# old one under IfNotPresent; a digest names exactly one image.
+define push-image
+	docker build -f $(3) --build-arg VERSION=$(VERSION) -t $(2):$(IMAGE_TAG) .
+	@mkdir -p $(IMAGES_DIR)
+	@digest=$$(docker push $(2):$(IMAGE_TAG) | tee /dev/stderr | sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p'); \
+		test -n "$$digest" || { echo "no digest in docker push output" >&2; exit 1; }; \
+		echo "$(2)@$$digest" > $(IMAGES_DIR)/$(1); \
+		echo "$(1): $(2)@$$digest"
+endef
+
+images: worker-push control-plane-push
+
+worker-push:
+	$(call push-image,worker,$(WORKER_REPO),deploy/worker/Dockerfile)
+
+control-plane-push:
+	$(call push-image,control-plane,$(CONTROL_PLANE_REPO),deploy/control-plane/Dockerfile)
 
 # Namespaces, quota, service accounts, RBAC and admission policies for the
 # checks.
@@ -90,9 +124,9 @@ k8s-apply:
 # runs in Postgres. Workers report to the control plane on this machine:
 # CONTROL_PLANE_URL defaults to host.docker.internal:8080.
 RUN_TOKEN_KEY ?= dev-run-token-key-not-a-secret
-run-k8s: build k8s-apply db-up migrate
+run-k8s: build $(if $(WORKER_IMAGE),,worker-push) k8s-apply db-up migrate
 	GITHUB_WEBHOOK_SECRET=secret STORE=postgres DATABASE_URL='$(DATABASE_URL)' \
-		EXECUTOR=kubernetes WORKER_IMAGE=$(WORKER_IMAGE) RUN_TOKEN_KEY=$(RUN_TOKEN_KEY) \
+		EXECUTOR=kubernetes WORKER_IMAGE="$(or $(WORKER_IMAGE),$$(cat $(IMAGES_DIR)/worker))" RUN_TOKEN_KEY=$(RUN_TOKEN_KEY) \
 		./$(BIN_DIR)/$(BINARY)
 
 clean:

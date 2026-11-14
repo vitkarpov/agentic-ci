@@ -1,6 +1,6 @@
 # The worker as a Job: same check as go-test-job.yaml, but build, lint and
 # test, with the result as JSON on stdout.
-#   make worker-load
+#   make cluster-up worker-push
 #   kubectl apply -f deploy/k8s/runs.yaml
 #   kubectl create -f deploy/examples/worker-job.yaml
 apiVersion: batch/v1
@@ -31,9 +31,9 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
         - name: worker
-          image: agentic-ci-worker:dev
-          # Loaded into kind with kind load, never pulled.
-          imagePullPolicy: Never
+          image: localhost:5001/agentic-ci-worker:dev
+          # Pulled from the local registry (make worker-push).
+          imagePullPolicy: Always
           args:
             - -repo=https://github.com/google/uuid
             - -commit=0f11ee6918f41a04c201eceeadf612a377bc7fbc # v1.6.0

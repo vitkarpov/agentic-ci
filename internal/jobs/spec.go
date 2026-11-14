@@ -128,8 +128,9 @@ func (s Spec) podSpec(r run.Run) corev1.PodSpec {
 		Containers: []corev1.Container{{
 			Name:  "worker",
 			Image: s.Image,
-			// The worker image is loaded into kind, not pulled (week 4: a
-			// registry). IfNotPresent works for both.
+			// Pulled from the registry once per node. The image is
+			// referenced by digest (make worker-push), so a cached copy is
+			// always the right one.
 			ImagePullPolicy: corev1.PullIfNotPresent,
 			Args: []string{
 				"-repo=" + r.Repo,

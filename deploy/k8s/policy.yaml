@@ -54,11 +54,14 @@ spec:
           (!has(c.env) || c.env.all(e, !has(e.valueFrom))))
       message: "checks may only have literal env values: no envFrom, no valueFrom"
     # Otherwise the control plane could run any image with the worker's
-    # setup. Week 4: the registry prefix goes here.
+    # setup. Only from our registry: a bare agentic-ci-worker would resolve
+    # to docker.io/library/agentic-ci-worker, which anyone can claim.
+    # Week 4 day 2: the registry comes from the Helm values.
     - expression: >-
         variables.containers.all(c,
-          c.image.startsWith('agentic-ci-worker:') || c.image.startsWith('agentic-ci-worker@'))
-      message: "checks run the agentic-ci-worker image"
+          c.image.startsWith('localhost:5001/agentic-ci-worker:') ||
+          c.image.startsWith('localhost:5001/agentic-ci-worker@'))
+      message: "checks run the agentic-ci-worker image from localhost:5001"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
