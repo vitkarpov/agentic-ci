@@ -49,6 +49,12 @@ jobs:
         # Separately, so the image download isn't counted in a test's time.
         run: docker pull postgres:17
       - run: make test-integration
+        env:
+          # No reaper: the runner VM is thrown away with its containers.
+          # With one, test binaries share it, and a package that starts
+          # just as the reaper exits (~10 s after the previous package's
+          # binary disconnects) gets "reaper: ... invalid port".
+          TESTCONTAINERS_RYUK_DISABLED: "true"
       - name: Coverage summary
         if: always()
         run: |
