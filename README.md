@@ -1,5 +1,7 @@
 # Agentic CI — практический курс
 
+[![CI](https://github.com/vitkarpov/agentic-ci/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vitkarpov/agentic-ci/actions/workflows/ci.yml)
+
 Самостоятельный курс на восемь недель, за который мы с нуля строим **Agentic CI** — инфраструктуру для проверки кода, написанного AI-агентами. По пути осваиваем Go, PostgreSQL, Kubernetes, Helm, GitHub Actions, observability и AI feedback loop.
 
 Представим систему, в которой AI-агент создаёт pull request. Перед мерджем система автоматически поднимает изолированное окружение, запускает проверки, собирает результаты и возвращает агенту структурированную обратную связь. Это небольшая, но реалистичная версия инфраструктуры для agent-first software development.
