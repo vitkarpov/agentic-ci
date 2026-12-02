@@ -1,0 +1,98 @@
+# Checks for every PR and every push to main: lint, tests (unit and
+# integration), the Helm chart, and that both images still build.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A new push to a PR cancels the run for the previous one; runs on main
+# all finish, each commit there gets its own result.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: go mod tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          # Same as on the laptop: a newer linter can fail a PR that
+          # changed nothing.
+          version: v2.15.0
+
+  # Unit and integration tests together: -tags integration builds both.
+  # Postgres comes from testcontainers, the runner has Docker.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Pull Postgres
+        # Separately, so the image download isn't counted in a test's time.
+        run: docker pull postgres:17
+      - run: make test-integration
+        env:
+          # No reaper: the runner VM is thrown away with its containers.
+          # With one, test binaries share it, and a package that starts
+          # just as the reaper exits (~10 s after the previous package's
+          # binary disconnects) gets "reaper: ... invalid port".
+          TESTCONTAINERS_RYUK_DISABLED: "true"
+      - name: Coverage summary
+        if: always()
+        run: |
+          test -f coverage.out || exit 0
+          { echo '```'; go tool cover -func=coverage.out | tail -n 1; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  helm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - run: make helm-lint
+      - name: helm template
+        # lint renders with defaults only; also the control-plane-less mode
+        # of make k8s-apply.
+        run: |
+          helm template agentic-ci deploy/helm/agentic-ci > /dev/null
+          helm template agentic-ci deploy/helm/agentic-ci \
+            --set controlPlane.enabled=false --set runs.networkPolicy.enabled=false > /dev/null
+
+  # Builds for linux/amd64 only, nothing is pushed: this catches a broken
+  # Dockerfile, the release workflow does the rest.
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        image: [control-plane, worker]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/${{ matrix.image }}/Dockerfile
+          push: false
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
