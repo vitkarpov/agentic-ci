@@ -96,6 +96,14 @@ spec:
                   name: {{ include "agentic-ci.secret" $ }}
                   key: {{ . }}
             {{- end }}
+            # Optional: without it no commit statuses are posted, and
+            # secrets from before it existed keep working.
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agentic-ci.secret" . }}
+                  key: GITHUB_TOKEN
+                  optional: true
           readinessProbe:
             httpGet:
               path: /healthz

@@ -96,3 +96,28 @@ jobs:
           push: false
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+  # The whole system in kind, as on a laptop: make cluster-up deploy, then a
+  # signed webhook and a real Job (deploy/e2e/e2e.sh). Slow, so a job of its
+  # own: lint and tests report first.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      # kind and kubectl are on the runner image.
+      - name: Tool versions
+        run: |
+          kind version
+          kubectl version --client
+      - run: make cluster-up
+      - run: make deploy
+      - run: make e2e
+      - name: Cluster state
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -50 || true

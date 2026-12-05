@@ -35,6 +35,7 @@ func TestConfig(t *testing.T) {
 				RunTimeout:      5 * time.Minute,
 				JobTTL:          10 * time.Minute,
 				ControlPlaneURL: "http://host.docker.internal:8080",
+				GitHubAPI:       "https://api.github.com",
 			},
 		},
 		{
@@ -55,6 +56,8 @@ func TestConfig(t *testing.T) {
 				"JOB_TTL":                "1h",
 				"CONTROL_PLANE_URL":      "http://cp.agentic-ci:8080",
 				"RUN_TOKEN_KEY":          "0123456789abcdef",
+				"GITHUB_TOKEN":           "tok",
+				"GITHUB_API_URL":         "http://github.test",
 			},
 			want: config.Config{
 				Addr:            ":8081",
@@ -72,6 +75,8 @@ func TestConfig(t *testing.T) {
 				JobTTL:          time.Hour,
 				ControlPlaneURL: "http://cp.agentic-ci:8080",
 				RunTokenKey:     "0123456789abcdef",
+				GitHubToken:     "tok",
+				GitHubAPI:       "http://github.test",
 			},
 		},
 		{
@@ -159,6 +164,7 @@ func TestConfig(t *testing.T) {
 				RunTimeout:      5 * time.Minute,
 				JobTTL:          10 * time.Minute,
 				ControlPlaneURL: "http://host.docker.internal:8080",
+				GitHubAPI:       "https://api.github.com",
 			},
 		},
 		{

@@ -23,6 +23,7 @@ import (
 	"github.com/vitkarpov/agentic-ci/internal/dispatch"
 	"github.com/vitkarpov/agentic-ci/internal/jobs"
 	"github.com/vitkarpov/agentic-ci/internal/run"
+	"github.com/vitkarpov/agentic-ci/internal/status"
 )
 
 var version = "dev"
@@ -71,6 +72,11 @@ func serve() error {
 	// keep their database until they finish.
 	defer closeStore()
 	logger.Info("store opened", "store", cfg.Store)
+	// Every run's status change reaches the PR; a no-op without a token.
+	store = status.Store{Store: store, Reporter: &status.Reporter{
+		API: cfg.GitHubAPI, Token: cfg.GitHubToken, Logger: logger.With("component", "status"),
+	}}
+	logger.Info("commit statuses", "enabled", cfg.GitHubToken != "")
 
 	srv := api.NewServer(store, logger, []byte(cfg.WebhookSecret), []byte(cfg.RunTokenKey))
 	httpSrv := &http.Server{
