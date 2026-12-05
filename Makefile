@@ -33,7 +33,7 @@ image-values = ref=$$(cat $(IMAGES_DIR)/$(2)) && \
 	db-up db-down db-reset psql \
 	migrate migrate-down migrate-status migrate-new \
 	cluster-up cluster-down images worker-push control-plane-push \
-	k8s-apply run-k8s helm-lint deploy undeploy port-forward
+	k8s-apply run-k8s helm-lint deploy undeploy port-forward e2e
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/$(BINARY)
@@ -143,6 +143,11 @@ undeploy:
 
 port-forward:
 	kubectl -n $(HELM_NAMESPACE) port-forward svc/$(HELM_RELEASE)-control-plane 8080:80
+
+# A signed webhook through the Service, a real Job, a succeeded run. Against
+# the current context: make cluster-up deploy first.
+e2e:
+	deploy/e2e/e2e.sh
 
 # Only the runs namespace, RBAC and policies, for the control plane on this
 # machine (run-k8s). Same release as deploy: switching between the two

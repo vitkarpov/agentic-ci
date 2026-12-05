@@ -1,0 +1,163 @@
+package status
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/vitkarpov/agentic-ci/internal/run"
+)
+
+type posted struct {
+	Path, Auth                  string
+	State, Context, Description string
+}
+
+func fakeGitHub(t *testing.T, code int) (*httptest.Server, func() []posted) {
+	t.Helper()
+	var mu sync.Mutex
+	var got []posted
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		got = append(got, posted{r.URL.Path, r.Header.Get("Authorization"), b["state"], b["context"], b["description"]})
+		mu.Unlock()
+		w.WriteHeader(code)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []posted { mu.Lock(); defer mu.Unlock(); return append([]posted(nil), got...) }
+}
+
+const (
+	repo = "https://github.com/octo/demo.git"
+	sha  = "0123456789abcdef0123456789abcdef01234567"
+)
+
+func newRun(id string) run.Run {
+	return run.Run{ID: id, Repo: repo, Commit: sha, Status: run.StatusQueued, CreatedAt: time.Now(), Checks: []run.Check{}}
+}
+
+func TestReport(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		r      run.Run
+		state  string
+		prefix string
+	}{
+		{"queued", run.Run{Status: run.StatusQueued}, "pending", "Queued"},
+		{"running", run.Run{Status: run.StatusRunning}, "pending", "Running"},
+		{"succeeded", run.Run{Status: run.StatusSucceeded}, "success", "All checks"},
+		{"failed", run.Run{Status: run.StatusFailed, Checks: []run.Check{{Name: "lint", Status: run.StatusSucceeded}, {Name: "test", Status: run.StatusFailed}}}, "failure", "Failed: test"},
+		{"timed out", run.Run{Status: run.StatusTimedOut}, "error", "Timed out"},
+		{"cancelled", run.Run{Status: run.StatusCancelled}, "error", "Cancelled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, got := fakeGitHub(t, http.StatusCreated)
+			tc.r.Repo, tc.r.Commit = repo, sha
+			(&Reporter{API: srv.URL, Token: "tok"}).Report(context.Background(), tc.r)
+
+			g := got()
+			if len(g) != 1 {
+				t.Fatalf("posts = %d, want 1", len(g))
+			}
+			p := g[0]
+			if p.Path != "/repos/octo/demo/statuses/"+sha || p.Auth != "Bearer tok" ||
+				p.State != tc.state || p.Context != "agentic-ci" || !strings.HasPrefix(p.Description, tc.prefix) {
+				t.Errorf("posted %+v, want state %s, description %q...", p, tc.state, tc.prefix)
+			}
+		})
+	}
+}
+
+func TestReportSkips(t *testing.T) {
+	srv, got := fakeGitHub(t, http.StatusCreated)
+	ctx := context.Background()
+	r := newRun("a")
+
+	(*Reporter)(nil).Report(ctx, r)
+	(&Reporter{API: srv.URL}).Report(ctx, r) // no token
+	other := r
+	other.Repo = "https://gitlab.com/octo/demo.git"
+	(&Reporter{API: srv.URL, Token: "t"}).Report(ctx, other)
+	other.Repo = "https://github.com/octo.git"
+	(&Reporter{API: srv.URL, Token: "t"}).Report(ctx, other)
+
+	if g := got(); len(g) != 0 {
+		t.Errorf("posted %+v, want nothing", g)
+	}
+}
+
+func TestReportGitHubErrorIsNotFatal(t *testing.T) {
+	srv, got := fakeGitHub(t, http.StatusForbidden)
+	(&Reporter{API: srv.URL, Token: "t"}).Report(context.Background(), newRun("a"))
+	if len(got()) != 1 {
+		t.Error("no post attempted")
+	}
+}
+
+func TestFailedDescriptionLimit(t *testing.T) {
+	r := run.Run{Status: run.StatusFailed}
+	for range 30 {
+		r.Checks = append(r.Checks, run.Check{Name: "a-long-check-name", Status: run.StatusFailed})
+	}
+	if _, d := describe(r); len(d) > 140 {
+		t.Errorf("description is %d characters, GitHub allows 140", len(d))
+	}
+}
+
+func TestStoreReportsEveryChange(t *testing.T) {
+	srv, got := fakeGitHub(t, http.StatusCreated)
+	ctx := context.Background()
+	s := Store{Store: run.NewMemoryStore(), Reporter: &Reporter{API: srv.URL, Token: "t"}}
+
+	d := run.Delivery{ID: "d1", Event: "pull_request", Action: "opened"}
+	r := newRun("0196c9a0-0000-7000-8000-000000000001")
+	if _, created, err := s.CreateFromDelivery(ctx, d, r); err != nil || !created {
+		t.Fatalf("create: %v, %v", created, err)
+	}
+	if _, created, _ := s.CreateFromDelivery(ctx, d, r); created {
+		t.Fatal("redelivery created a run")
+	}
+	if _, ok, err := s.Claim(ctx, time.Minute); err != nil || !ok {
+		t.Fatalf("claim: %v, %v", ok, err)
+	}
+	err := s.Finish(ctx, r.ID, run.Outcome{Status: run.StatusSucceeded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A conflicting change reports nothing.
+	if err := s.Finish(ctx, r.ID, run.Outcome{Status: run.StatusFailed}); err == nil {
+		t.Fatal("second finish succeeded")
+	}
+
+	var states []string
+	for _, p := range got() {
+		states = append(states, p.State)
+	}
+	if want := "pending pending success"; strings.Join(states, " ") != want {
+		t.Errorf("states = %v, want %s", states, want)
+	}
+}
+
+func TestStoreTransitionReports(t *testing.T) {
+	srv, got := fakeGitHub(t, http.StatusCreated)
+	ctx := context.Background()
+	mem := run.NewMemoryStore()
+	s := Store{Store: mem, Reporter: &Reporter{API: srv.URL, Token: "t"}}
+	r := newRun("0196c9a0-0000-7000-8000-000000000002")
+	if _, err := mem.Create(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Transition(ctx, r.ID, run.StatusQueued, run.StatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if g := got(); len(g) != 1 || g[0].State != "failure" {
+		t.Errorf("posts = %+v, want one failure", g)
+	}
+}

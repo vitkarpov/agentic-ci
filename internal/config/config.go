@@ -50,6 +50,12 @@ type Config struct {
 	// runtoken. Required with the Kubernetes executor, at least
 	// runtoken.MinKeyLen bytes. Without it no result is accepted.
 	RunTokenKey string
+	// GITHUB_TOKEN publishes run statuses to the PR's commit: a fine-grained
+	// token with "Commit statuses: write" on the repos it checks. Empty: no
+	// statuses are posted.
+	GitHubToken string
+	// GITHUB_API_URL, default https://api.github.com.
+	GitHubAPI string
 }
 
 // Load reads Config from the environment. Unset or empty variables get their
@@ -68,6 +74,8 @@ func Load() (Config, error) {
 		JobTTL:          10 * time.Minute,
 		ControlPlaneURL: "http://host.docker.internal:8080",
 		RunTokenKey:     os.Getenv("RUN_TOKEN_KEY"),
+		GitHubToken:     os.Getenv("GITHUB_TOKEN"),
+		GitHubAPI:       "https://api.github.com",
 		WebhookSecret:   os.Getenv("GITHUB_WEBHOOK_SECRET"),
 		Store:           os.Getenv("STORE"),
 		DatabaseURL:     os.Getenv("DATABASE_URL"),
@@ -122,6 +130,7 @@ func Load() (Config, error) {
 		"WORKER_IMAGE":           &cfg.WorkerImage,
 		"WORKER_SERVICE_ACCOUNT": &cfg.WorkerAccount,
 		"CONTROL_PLANE_URL":      &cfg.ControlPlaneURL,
+		"GITHUB_API_URL":         &cfg.GitHubAPI,
 	} {
 		if v := os.Getenv(name); v != "" {
 			*dst = v

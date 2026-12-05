@@ -55,14 +55,18 @@ runs:
       - 192.168.0.0/16
       - 169.254.0.0/16 # cloud metadata endpoints
 
-# GITHUB_WEBHOOK_SECRET, RUN_TOKEN_KEY and DATABASE_URL for the control plane.
+# GITHUB_WEBHOOK_SECRET, RUN_TOKEN_KEY and DATABASE_URL for the control plane,
+# and GITHUB_TOKEN if it should post commit statuses.
 secrets:
-  # A Secret in the release namespace with those three keys; the values below
-  # are then ignored.
+  # A Secret in the release namespace with the first three keys (and
+  # GITHUB_TOKEN, optional); the values below are then ignored.
   existingSecret: ""
   # Empty: generated on install and kept on upgrades.
   webhookSecret: ""
   runTokenKey: ""
+  # Fine-grained token, "Commit statuses: write" on the checked repos. Empty:
+  # no statuses. Prefer --set-file or existingSecret to keeping it in a file.
+  githubToken: ""
 
 # Used when postgres.enabled is false (and there's no existingSecret).
 databaseURL: ""
