@@ -161,3 +161,37 @@ func TestStoreTransitionReports(t *testing.T) {
 		t.Errorf("posts = %+v, want one failure", g)
 	}
 }
+
+func TestStoreReapReports(t *testing.T) {
+	srv, got := fakeGitHub(t, http.StatusCreated)
+	ctx := context.Background()
+	mem := run.NewMemoryStore()
+	s := Store{Store: mem, Reporter: &Reporter{API: srv.URL, Token: "t"}}
+	r := newRun("0196c9a0-0000-7000-8000-000000000003")
+	if _, err := mem.Create(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	// Claimed behind the decorator's back: only Reap's post is under test.
+	if _, ok, err := mem.Claim(ctx, time.Millisecond); err != nil || !ok {
+		t.Fatalf("claim: %v, %v", ok, err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	reaped, err := s.Reap(ctx)
+	if err != nil || len(reaped) != 1 {
+		t.Fatalf("Reap() = %v, %v, want one run", reaped, err)
+	}
+	// A PR that stayed on "Running checks" forever is what this is for.
+	g := got()
+	if len(g) != 1 || g[0].State != "error" || g[0].Description != "Timed out" {
+		t.Errorf("posts = %+v, want one error \"Timed out\"", g)
+	}
+
+	// Nothing left to reap: nothing posted.
+	if reaped, err := s.Reap(ctx); err != nil || len(reaped) != 0 {
+		t.Fatalf("second Reap() = %v, %v, want none", reaped, err)
+	}
+	if g := got(); len(g) != 1 {
+		t.Errorf("posts = %+v, want still one", g)
+	}
+}

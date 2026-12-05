@@ -19,6 +19,10 @@ type MemoryStore struct {
 	runs map[string]Run
 	// deliveries maps a delivery ID to the ID of the run it created.
 	deliveries map[string]string
+	// leases maps the ID of a run Claim leased to when the lease expires. A
+	// run only has an entry while it's running, as in Postgres, where Transition
+	// and Finish clear lease_expires_at.
+	leases map[string]time.Time
 }
 
 // NewMemoryStore returns an empty MemoryStore.
@@ -26,6 +30,7 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		runs:       make(map[string]Run),
 		deliveries: make(map[string]string),
+		leases:     make(map[string]time.Time),
 	}
 }
 
@@ -139,6 +144,7 @@ func (s *MemoryStore) Transition(_ context.Context, id string, from, to Status) 
 	}
 	r.Status = to
 	s.runs[r.ID] = r
+	delete(s.leases, r.ID)
 	return nil
 }
 
@@ -169,6 +175,7 @@ func (s *MemoryStore) Finish(_ context.Context, id string, o Outcome) error {
 	}
 	r.Result = slices.Clone(o.Result)
 	s.runs[r.ID] = r
+	delete(s.leases, r.ID)
 	return nil
 }
 
@@ -200,7 +207,39 @@ func (s *MemoryStore) Claim(_ context.Context, d time.Duration) (Lease, bool, er
 	oldest = cloned(oldest)
 	// Microseconds in UTC, like timestamptz.
 	expires := time.Now().Add(d).Truncate(time.Microsecond).UTC()
+	s.leases[oldest.ID] = expires
 	return Lease{Run: oldest, Expires: expires}, true, nil
+}
+
+// Reap times out the running runs whose lease has expired, see Store.Reap.
+// The scan and the moves are under one lock, so a run can't be finished
+// between them.
+func (s *MemoryStore) Reap(_ context.Context) ([]Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	var reaped []Run
+	for id, expires := range s.leases {
+		r := s.runs[id]
+		if r.Status != StatusRunning || !expires.Before(now) {
+			continue
+		}
+		r.Status = StatusTimedOut
+		r.Reason = ReasonLeaseExpired
+		s.runs[id] = r
+		delete(s.leases, id)
+		reaped = append(reaped, cloned(r))
+	}
+	// Oldest first, whatever the map's order: a stable result for callers
+	// and tests.
+	slices.SortFunc(reaped, func(a, b Run) int {
+		if queuedBefore(a, b) {
+			return -1
+		}
+		return 1
+	})
+	return reaped, nil
 }
 
 // queuedBefore reports whether a comes before b in the queue: older first,

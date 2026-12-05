@@ -48,8 +48,8 @@ stateDiagram-v2
 | `running → succeeded` | Worker (`POST /runs/{id}/result`); job watcher, если отчёт не дошёл | Все проверки завершились успешно. | 3 |
 | `running → failed` | Worker (`POST /runs/{id}/result`); job watcher | Проверка упала или не смогла выполниться; Job упал или удалён без отчёта. | 3 |
 | `running → cancelled` | Control plane (API) | Отмена; control plane также удаляет Job. | 5 |
-| `running → timed_out` | Worker (свой `-timeout`); job watcher (`DeadlineExceeded`); reaper | Истёк deadline проверок или Job; lease истёк и попытки кончились (неделя 5). | 3, 5 |
-| `running → queued` | Reaper (control plane) | Lease истёк (worker пропал), попытки ещё есть: `attempt + 1`. | 5 |
+| `running → timed_out` | Worker (свой `-timeout`); job watcher (`DeadlineExceeded`); reaper | Истёк deadline проверок или Job; lease истёк, а run никто не завершил (`reason = 'lease expired'`). | 3, 5 (д1) |
+| `running → queued` | Reaper (control plane) | Lease истёк (worker пропал), попытки ещё есть: `attempt + 1`. Пока не реализовано: reaper всегда ставит `timed_out` (неделя 5, день 2). | 5 (д2) |
 
 ## Решения
 
@@ -59,3 +59,7 @@ stateDiagram-v2
 - **`running → queued` — не повтор упавшей проверки.** Это восстановление после потери worker (инфраструктурная ошибка). Если упала сама проверка, run уходит в `failed`.
 - **Гонки.** Отмена и завершение могут прийти одновременно. Переход применяется условным `UPDATE ... WHERE id = $1 AND status = $from`: выигрывает первый, второй видит 0 обновлённых строк (неделя 2, день 3).
 - **Временные метки.** `started_at` ставится при `queued → running`, `finished_at` — при входе в терминальное состояние. Инвариант: `finished_at IS NOT NULL` тогда и только тогда, когда статус терминальный.
+- **Три уровня тайм-аута.** Проверки в worker ограничены его `-timeout`; Job — `activeDeadlineSeconds` (`-timeout` + 30 с), его обеспечивает Kubernetes; run — lease (deadline Job + 1 мин), его обеспечивает reaper. Каждый следующий уровень шире предыдущего, поэтому обычно сначала срабатывает самый узкий и успевает сообщить причину. Reaper — страховка на случай, когда не сработали ни worker, ни watcher.
+- **Lease — срок, а не забор.** Reaper переводит run в `timed_out` только по истёкшему lease, но и опоздавший отчёт worker'а принимается, пока reaper до run не добрался. Кто первый, тот и прав (compare-and-swap, как везде). Heartbeat не нужен: lease фиксирован и не короче deadline Job, а его соблюдает Kubernetes.
+- **Причина.** `runs.reason` заполняет только control plane, когда завершает run сам; для отчёта worker'а есть `result`. Пустая причина — run завершился отчётом или ещё не завершён.
+- **Lease есть только у run, взятого через `Claim`.** Любой `Transition` и `Finish` его сбрасывают: run, запущенный без `Claim`, reaper не трогает, а устаревший lease не переживает возврат в очередь.

@@ -804,6 +804,222 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 			t.Errorf("checks = %+v, want the winner's %+v", got.Checks, want)
 		}
 	})
+
+	t.Run("reap times out expired runs", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		a := mustClaimFor(t, s, shortLease)
+		b := mustClaimFor(t, s, shortLease)
+		expire()
+
+		reaped, err := s.Reap(t.Context())
+		if err != nil {
+			t.Fatalf("Reap() error = %v", err)
+		}
+		if len(reaped) != 2 || reaped[0].ID != a.ID || reaped[1].ID != b.ID {
+			t.Fatalf("Reap() = %v, want runs %s and %s, oldest first", ids(reaped), a.ID, b.ID)
+		}
+		for _, got := range reaped {
+			if got.Status != run.StatusTimedOut || got.Reason != run.ReasonLeaseExpired || got.Checks == nil {
+				t.Errorf("Reap() run = %+v, want timed_out, reason %q, checks", got, run.ReasonLeaseExpired)
+			}
+			// What Reap returns is what's stored.
+			stored, err := s.GetByID(t.Context(), got.ID)
+			if err != nil {
+				t.Fatalf("GetByID(%q) error = %v", got.ID, err)
+			}
+			assertSameRun(t, "GetByID after Reap", stored, got)
+		}
+
+		// Done once: the runs are terminal now.
+		if again, err := s.Reap(t.Context()); err != nil || len(again) != 0 {
+			t.Errorf("second Reap() = %v, %v, want no runs", ids(again), err)
+		}
+	})
+
+	t.Run("reap leaves other runs alone", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+
+		// A control that is reaped, so that nothing passing here is for lack
+		// of anything to reap.
+		expired := mustClaimFor(t, s, shortLease)
+		alive := mustClaimFor(t, s, time.Hour)
+		finished := mustClaimFor(t, s, shortLease)
+		if err := s.Finish(t.Context(), finished.ID, run.Outcome{Status: run.StatusSucceeded}); err != nil {
+			t.Fatalf("Finish() error = %v", err)
+		}
+		// Started by Transition, not Claim: no lease at all.
+		unleased := mustCreate(t, s)
+		if err := s.Transition(t.Context(), unleased.ID, run.StatusQueued, run.StatusRunning); err != nil {
+			t.Fatalf("Transition(queued -> running) error = %v", err)
+		}
+		queued := mustCreate(t, s)
+		expire()
+
+		reaped, err := s.Reap(t.Context())
+		if err != nil {
+			t.Fatalf("Reap() error = %v", err)
+		}
+		if len(reaped) != 1 || reaped[0].ID != expired.ID {
+			t.Fatalf("Reap() = %v, want only %s", ids(reaped), expired.ID)
+		}
+		assertStatus(t, s, alive.ID, run.StatusRunning)
+		assertStatus(t, s, finished.ID, run.StatusSucceeded)
+		assertStatus(t, s, unleased.ID, run.StatusRunning)
+		assertStatus(t, s, queued.ID, run.StatusQueued)
+	})
+
+	t.Run("reap with nothing to reap", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		mustCreate(t, s)
+		if reaped, err := s.Reap(t.Context()); err != nil || len(reaped) != 0 {
+			t.Errorf("Reap() = %v, %v, want no runs", ids(reaped), err)
+		}
+	})
+
+	t.Run("a report after the lease expired still counts until the reaper looks", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaimFor(t, s, shortLease)
+		expire()
+
+		// The lease is the reaper's license, not a fence: a worker that
+		// reports first, even late, wins.
+		if err := s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded}); err != nil {
+			t.Fatalf("Finish() after expiry error = %v", err)
+		}
+		if reaped, err := s.Reap(t.Context()); err != nil || len(reaped) != 0 {
+			t.Errorf("Reap() = %v, %v, want no runs", ids(reaped), err)
+		}
+		assertStatus(t, s, r.ID, run.StatusSucceeded)
+	})
+
+	t.Run("a report after the reaper came is a conflict", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaimFor(t, s, shortLease)
+		expire()
+		if reaped, err := s.Reap(t.Context()); err != nil || len(reaped) != 1 {
+			t.Fatalf("Reap() = %v, %v, want the run", ids(reaped), err)
+		}
+
+		result := json.RawMessage(`{"late":true}`)
+		err := s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded, Result: result})
+		if !errors.Is(err, run.ErrStatusConflict) {
+			t.Fatalf("Finish() after Reap error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		if got.Status != run.StatusTimedOut || got.Result != nil {
+			t.Errorf("run = %s with result %s, want timed_out without the late result", got.Status, got.Result)
+		}
+	})
+
+	t.Run("a requeued run doesn't keep its old lease", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaimFor(t, s, shortLease)
+		// Back to the queue and started again without a Claim: whatever lease
+		// the first claim left is over, and mustn't time the run out.
+		if err := s.Transition(t.Context(), r.ID, run.StatusRunning, run.StatusQueued); err != nil {
+			t.Fatalf("Transition(running -> queued) error = %v", err)
+		}
+		if err := s.Transition(t.Context(), r.ID, run.StatusQueued, run.StatusRunning); err != nil {
+			t.Fatalf("Transition(queued -> running) error = %v", err)
+		}
+		expire()
+
+		if reaped, err := s.Reap(t.Context()); err != nil || len(reaped) != 0 {
+			t.Errorf("Reap() = %v, %v, want no runs", ids(reaped), err)
+		}
+		assertStatus(t, s, r.ID, run.StatusRunning)
+	})
+
+	t.Run("concurrent reaps and finishes: one wins", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaimFor(t, s, shortLease)
+		expire()
+
+		// The reaper (two of them, as with two control planes) racing the
+		// worker's report.
+		const n = 8
+		finishErrs := make([]error, n)
+		reapedBy := make([][]run.Run, n)
+		reapErrs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				if i%2 == 0 {
+					finishErrs[i] = s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded})
+				} else {
+					reapedBy[i], reapErrs[i] = s.Reap(t.Context())
+				}
+			})
+		}
+		wg.Wait()
+
+		wins, finished, reaped := 0, 0, 0
+		for i := range n {
+			if i%2 == 0 {
+				switch {
+				case finishErrs[i] == nil:
+					wins++
+					finished++
+				case !errors.Is(finishErrs[i], run.ErrStatusConflict):
+					t.Errorf("Finish %d error = %v, want nil or %v", i, finishErrs[i], run.ErrStatusConflict)
+				}
+				continue
+			}
+			if reapErrs[i] != nil {
+				t.Errorf("Reap %d error = %v", i, reapErrs[i])
+			}
+			if len(reapedBy[i]) > 0 {
+				wins++
+				reaped += len(reapedBy[i])
+			}
+		}
+		if wins != 1 {
+			t.Fatalf("%d calls moved the run (%d finishes, %d reaped), want exactly 1", wins, finished, reaped)
+		}
+		want := run.StatusTimedOut
+		if finished == 1 {
+			want = run.StatusSucceeded
+		}
+		assertStatus(t, s, r.ID, want)
+	})
+}
+
+// shortLease is a lease that's over by the time expire returns.
+const shortLease = time.Millisecond
+
+// expire waits until leases of shortLease are over, on the clock of a
+// database too, which may run a little behind ours.
+func expire() { time.Sleep(100 * time.Millisecond) }
+
+// mustClaimFor stores a new run and claims it for d. Like mustClaim, it needs
+// a store of the subtest's own, and it takes the oldest queued run.
+func mustClaimFor(t *testing.T, s run.Store, d time.Duration) run.Run {
+	t.Helper()
+	r := mustCreate(t, s)
+	l, ok, err := s.Claim(t.Context(), d)
+	if err != nil || !ok || l.Run.ID != r.ID {
+		t.Fatalf("Claim(%s) = %+v, %t, %v, want run %s", d, l.Run, ok, err, r.ID)
+	}
+	return l.Run
+}
+
+// ids returns the IDs of runs, for messages.
+func ids(runs []run.Run) []string {
+	out := make([]string, len(runs))
+	for i, r := range runs {
+		out[i] = r.ID
+	}
+	return out
 }
 
 // mustClaim stores a new run and claims it: the run is running, as Finish

@@ -214,6 +214,17 @@ func (s Store) Claim(ctx context.Context, d time.Duration) (run.Lease, bool, err
 	return l, ok, err
 }
 
+// Reap posts "timed out" for every run it timed out. They come back whole, so
+// there's no read to report them. Reported even if Reap failed halfway: the
+// runs it did return are timed out in the store.
+func (s Store) Reap(ctx context.Context) ([]run.Run, error) {
+	reaped, err := s.Store.Reap(ctx)
+	for _, r := range reaped {
+		s.Reporter.Report(ctx, r)
+	}
+	return reaped, err
+}
+
 func (s Store) report(ctx context.Context, id string) {
 	if s.Reporter == nil || s.Reporter.Token == "" {
 		return
