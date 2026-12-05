@@ -30,9 +30,19 @@ deploy/helm/...         — необязательный secrets.githubToken →
 - **e2e шлёт то, что шлёт GitHub, минус сам GitHub:** те же заголовки и HMAC. Репозиторий публичный, коммит зафиксирован (`google/uuid@0f11ee6`) — результат не зависит от чужих пушей. Заодно проверяются повторная доставка (200, тот же run) и поддельная подпись (401).
 - **Отдельная джоба e2e.** Она медленная; lint и тесты отчитываются раньше.
 
+### Настоящий webhook
+
+Тестовый репозиторий `vitkarpov/agentic-ci-demo` (маленький Go-модуль с тестом), PR №1. Webhook репозитория → smee.io → `smee-client` → `kubectl port-forward` → control plane в kind. Токен — fine-grained, только этот репозиторий, «Commit statuses: write», в Secret через `helm upgrade --reuse-values --set-file secrets.githubToken=...`.
+
+Close + reopen PR → доставка `reopened` → run → на коммите PR: `pending` (Queued) → `pending` (Running checks) → `success` (All checks passed) за ~17 с. В логе по одной записи «commit status posted» на каждое изменение.
+
+Заметки по ходу:
+- `--set-file` кладёт файл как есть: перевод строки в конце токена сломал бы заголовок `Authorization`. Проверили `tail -c1` до деплоя.
+- smee показал три доставки (`ping`, `closed`, `reopened`) — ответы 200, 202, 201: `closed` игнорируется, как и должно.
+- `make deploy` не принимает дополнительные флаги helm, поэтому токен ставили прямым `helm upgrade --reuse-values`. Постоянный путь — `existingSecret` с ключом `GITHUB_TOKEN`.
+
 ### Осталось
 
-- Настоящий webhook из тестового репозитория (токен, туннель) и скриншот статуса в PR — чек-лист ниже не закрыт.
-- Джоба `e2e` в CI не проверена на раннере: локально — macOS/arm64, на ubuntu первый прогон будет на PR.
 - Сделать `e2e` обязательной в ruleset вместе с остальными.
-- Тег `week-04` — после мерджа: он запускает `release.yml` и публикует образы в GHCR.
+- Тег `week-04` — запускает `release.yml` и публикует образы в GHCR.
+- Токен живёт 7 дней; webhook и smee-канал — временные, после курса удалить.
