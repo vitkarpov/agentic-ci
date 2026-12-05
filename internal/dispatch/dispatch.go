@@ -49,7 +49,7 @@ type Dispatcher struct {
 
 // Run claims and executes runs until ctx ends, then returns. A run being
 // executed when ctx ends is finished first, within its lease: abandoned, it
-// would stay running until a reaper requeued it.
+// would stay running until the reaper timed it out.
 func (d *Dispatcher) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		if !d.next(ctx) {
@@ -100,7 +100,7 @@ func (d *Dispatcher) execute(ctx context.Context, r run.Run) {
 		return
 	case ctx.Err() != nil:
 		// The lease is over: the run is no longer surely ours to finish.
-		// Left running, it's the reaper's to requeue or time out.
+		// Left running, it's the reaper's to time out.
 		log.Warn("run lease expired", "error", ctx.Err())
 		return
 	case err != nil:

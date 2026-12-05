@@ -33,8 +33,8 @@ func (s *PostgresStore) GetByID(ctx context.Context, id string) (Run, error) {
 	}
 
 	r := Run{}
-	const q = "SELECT id, repo, commit_sha, status, created_at, result FROM runs WHERE id = $1"
-	err = s.pool.QueryRow(ctx, q, uid).Scan(&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &r.Result)
+	const q = "SELECT id, repo, commit_sha, status, created_at, result, COALESCE(reason, '') FROM runs WHERE id = $1"
+	err = s.pool.QueryRow(ctx, q, uid).Scan(&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &r.Result, &r.Reason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, ErrNotFound
 	}
@@ -180,14 +180,17 @@ func (s *PostgresStore) Transition(ctx context.Context, id string, from, to Stat
 
 	// $3 is text everywhere: as run_status in SET and text in CASE, Postgres
 	// would deduce two types for one parameter. text -> run_status is an
-	// assignment cast, so SET accepts it. Timestamps keep the CHECKs on
-	// runs true: started_at on entering running (and cleared on a requeue,
-	// the next attempt starts over), finished_at on entering a terminal
-	// status.
+	// assignment cast, so SET accepts it. The lease is cleared: only Claim
+	// leases a run, so a run Transition moved to running has none and isn't
+	// the reaper's, and a stale one must not outlive a requeue. Timestamps
+	// keep the CHECKs on runs true: started_at on entering running (and
+	// cleared on a requeue, the next attempt starts over), finished_at on
+	// entering a terminal status.
 	const q = `
     UPDATE runs
     SET status      = $3::text,
         updated_at  = now(),
+        lease_expires_at = NULL,
         started_at  = CASE $3::text WHEN 'running' THEN now()
                                     WHEN 'queued'  THEN NULL
                                     ELSE started_at END,
@@ -247,6 +250,7 @@ func (s *PostgresStore) Finish(ctx context.Context, id string, o Outcome) error 
     SET status      = $2::text,
         updated_at  = now(),
         finished_at = now(),
+        lease_expires_at = NULL,
         result      = $3
     WHERE id = $1 AND status = 'running'`
 	const qDelete = "DELETE FROM checks WHERE run_id = $1"
@@ -339,11 +343,56 @@ func (s *PostgresStore) Claim(ctx context.Context, d time.Duration) (Lease, bool
 
 	// After the commit: the run is already ours, and if reading its checks
 	// fails, it stays running until the lease runs out and the reaper
-	// requeues it, like a worker that died right after claiming.
+	// times it out, like a worker that died right after claiming.
 	if r.Checks, err = s.checks(ctx, uuid.MustParse(r.ID)); err != nil {
 		return Lease{}, false, err
 	}
 	return l, true, nil
+}
+
+// Reap times out the running runs whose lease has expired, see Store.Reap.
+//
+// One UPDATE, no SELECT before it: its WHERE is the compare-and-swap. A
+// concurrent Finish or Transition of the same run holds its row lock; ours
+// waits, then rechecks WHERE against the new row, sees it's no longer
+// running and skips it. And the other way round. The lease is compared with
+// the database's now(), the clock Claim counted it on.
+//
+// A NULL lease is never < now(), so a run started by Transition, which has no
+// lease, isn't reaped. It goes through runs_running_lease_idx.
+func (s *PostgresStore) Reap(ctx context.Context) ([]Run, error) {
+	const q = `
+    UPDATE runs
+    SET status           = 'timed_out',
+        updated_at       = now(),
+        finished_at      = now(),
+        lease_expires_at = NULL,
+        reason           = $1
+    WHERE status = 'running' AND lease_expires_at < now()
+    RETURNING id, repo, commit_sha, status, created_at, reason`
+	rows, err := s.pool.Query(ctx, q, ReasonLeaseExpired)
+	if err != nil {
+		return nil, fmt.Errorf("reap runs: %w", err)
+	}
+	reaped, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Run, error) {
+		var r Run
+		err := row.Scan(&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &r.Reason)
+		r.CreatedAt = r.CreatedAt.UTC()
+		return r, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reap runs: %w", err)
+	}
+
+	// After the commit, like in Claim: the runs are timed out whether or not
+	// their checks can be read, and a failure here must not hide that from
+	// the caller, which reports them.
+	for i := range reaped {
+		if reaped[i].Checks, err = s.checks(ctx, uuid.MustParse(reaped[i].ID)); err != nil {
+			return reaped, err
+		}
+	}
+	return reaped, nil
 }
 
 // insertRun inserts r and its checks in tx and sets r.ID and r.CreatedAt to

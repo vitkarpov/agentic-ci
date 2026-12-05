@@ -71,6 +71,10 @@ type Run struct {
 	// report (the Job failed, was deleted). Postgres stores it as jsonb, so
 	// it comes back with the same content but not the same bytes.
 	Result json.RawMessage `json:"result,omitempty"`
+	// Reason says why the control plane ended the run, when the worker didn't
+	// report it: "" for a run that finished by its worker's report or isn't
+	// finished. See Store.Reap.
+	Reason string `json:"reason,omitempty"`
 }
 
 // Outcome is how a run ended, see Store.Finish.
@@ -112,7 +116,7 @@ func uniqueChecks(checks []Check) error {
 
 // Lease is a worker's claim on a run: the run is running and belongs to the
 // worker until Expires. A run whose lease expired is presumed abandoned and
-// is the reaper's to requeue or time out (week 5).
+// is the reaper's to time out, see Store.Reap.
 type Lease struct {
 	Run     Run
 	Expires time.Time
@@ -211,4 +215,21 @@ type Store interface {
 	// ErrDuplicateCheck if two of o.Checks share a name, ErrNotFound if there
 	// is no such run and ErrStatusConflict if it isn't running.
 	Finish(ctx context.Context, id string, o Outcome) error
+
+	// Reap moves every running run whose lease has expired to
+	// StatusTimedOut, with Reason ReasonLeaseExpired, and returns them as
+	// GetByID would after. No run is reaped before its lease is over, and a
+	// run that isn't running, or has no lease because Transition, not Claim,
+	// started it, is left alone.
+	//
+	// Like Transition from StatusRunning and Finish, it's a compare-and-swap
+	// per run: of a concurrent Reap and Finish, Transition or Reap, exactly
+	// one moves the run, and the others skip it. It returns the runs it
+	// moved, none if there's nothing to reap.
+	Reap(ctx context.Context) ([]Run, error)
 }
+
+// ReasonLeaseExpired is the Reason of a run Store.Reap timed out: its worker
+// neither reported nor kept the run alive, and the Job watcher didn't finish
+// it either.
+const ReasonLeaseExpired = "lease expired"

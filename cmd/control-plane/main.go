@@ -22,15 +22,19 @@ import (
 	"github.com/vitkarpov/agentic-ci/internal/config"
 	"github.com/vitkarpov/agentic-ci/internal/dispatch"
 	"github.com/vitkarpov/agentic-ci/internal/jobs"
+	"github.com/vitkarpov/agentic-ci/internal/reaper"
 	"github.com/vitkarpov/agentic-ci/internal/run"
 	"github.com/vitkarpov/agentic-ci/internal/status"
 )
 
 var version = "dev"
 
-// Dispatching. The reaper that acts on expired leases comes in week 5.
+// Dispatching.
 const (
 	dispatchPoll = time.Second
+	// How often the reaper looks for runs whose lease expired. The lease is
+	// minutes, so a run is timed out seconds after it, not at the very moment.
+	reapInterval = 10 * time.Second
 	// With the stub, far longer than it needs.
 	stubLease = 30 * time.Second
 	stubDelay = 2 * time.Second
@@ -108,6 +112,11 @@ func serve() error {
 			}
 		})
 	}
+	// Times out runs whose lease expired, with either executor. Not tied to
+	// DISPATCH_WORKERS: a control plane that only serves the API still cleans
+	// up. Waited for like the dispatchers.
+	reap := &reaper.Reaper{Store: store, Logger: logger.With("component", "reaper"), Interval: reapInterval}
+	dispatchers.Go(func() { reap.Run(ctx) })
 	for i := range cfg.DispatchWorkers {
 		d := &dispatch.Dispatcher{
 			Store:    store,
