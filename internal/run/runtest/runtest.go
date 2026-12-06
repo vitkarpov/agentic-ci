@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -812,7 +813,7 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		b := mustClaimFor(t, s, shortLease)
 		expire()
 
-		reaped, err := s.Reap(t.Context())
+		reaped, err := s.Reap(t.Context(), noRetry)
 		if err != nil {
 			t.Fatalf("Reap() error = %v", err)
 		}
@@ -832,7 +833,7 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		}
 
 		// Done once: the runs are terminal now.
-		if again, err := s.Reap(t.Context()); err != nil || len(again) != 0 {
+		if again, err := s.Reap(t.Context(), noRetry); err != nil || len(again) != 0 {
 			t.Errorf("second Reap() = %v, %v, want no runs", ids(again), err)
 		}
 	})
@@ -857,7 +858,7 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		queued := mustCreate(t, s)
 		expire()
 
-		reaped, err := s.Reap(t.Context())
+		reaped, err := s.Reap(t.Context(), noRetry)
 		if err != nil {
 			t.Fatalf("Reap() error = %v", err)
 		}
@@ -874,7 +875,7 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		t.Parallel()
 		s := newStore(t)
 		mustCreate(t, s)
-		if reaped, err := s.Reap(t.Context()); err != nil || len(reaped) != 0 {
+		if reaped, err := s.Reap(t.Context(), noRetry); err != nil || len(reaped) != 0 {
 			t.Errorf("Reap() = %v, %v, want no runs", ids(reaped), err)
 		}
 	})
@@ -890,7 +891,7 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		if err := s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded}); err != nil {
 			t.Fatalf("Finish() after expiry error = %v", err)
 		}
-		if reaped, err := s.Reap(t.Context()); err != nil || len(reaped) != 0 {
+		if reaped, err := s.Reap(t.Context(), noRetry); err != nil || len(reaped) != 0 {
 			t.Errorf("Reap() = %v, %v, want no runs", ids(reaped), err)
 		}
 		assertStatus(t, s, r.ID, run.StatusSucceeded)
@@ -901,7 +902,7 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		s := newStore(t)
 		r := mustClaimFor(t, s, shortLease)
 		expire()
-		if reaped, err := s.Reap(t.Context()); err != nil || len(reaped) != 1 {
+		if reaped, err := s.Reap(t.Context(), noRetry); err != nil || len(reaped) != 1 {
 			t.Fatalf("Reap() = %v, %v, want the run", ids(reaped), err)
 		}
 
@@ -933,7 +934,7 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		}
 		expire()
 
-		if reaped, err := s.Reap(t.Context()); err != nil || len(reaped) != 0 {
+		if reaped, err := s.Reap(t.Context(), noRetry); err != nil || len(reaped) != 0 {
 			t.Errorf("Reap() = %v, %v, want no runs", ids(reaped), err)
 		}
 		assertStatus(t, s, r.ID, run.StatusRunning)
@@ -957,7 +958,7 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 				if i%2 == 0 {
 					finishErrs[i] = s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded})
 				} else {
-					reapedBy[i], reapErrs[i] = s.Reap(t.Context())
+					reapedBy[i], reapErrs[i] = s.Reap(t.Context(), noRetry)
 				}
 			})
 		}
@@ -992,6 +993,326 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		}
 		assertStatus(t, s, r.ID, want)
 	})
+
+	t.Run("an infra failure requeues the run for another attempt", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+
+		got, err := s.Fail(t.Context(), r.ID, infra(r.Attempt), retry3)
+		if err != nil {
+			t.Fatalf("Fail() error = %v", err)
+		}
+		if got.Status != run.StatusQueued || got.Attempt != 1 || got.Class != run.ClassInfraError || got.Reason != "pod evicted" {
+			t.Errorf("Fail() = %+v, want queued, attempt 1, infra_error, reason", got)
+		}
+		stored, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID() error = %v", err)
+		}
+		assertSameRun(t, "GetByID", stored, got)
+
+		// Next attempt: claimed again, and its lease is its own.
+		l, ok, err := s.Claim(t.Context(), time.Minute)
+		if err != nil || !ok || l.Run.ID != r.ID || l.Run.Attempt != 1 {
+			t.Fatalf("Claim() = %+v, %t, %v, want run %s on attempt 1", l.Run, ok, err, r.ID)
+		}
+	})
+
+	t.Run("a failure that isn't infra ends the run", func(t *testing.T) {
+		t.Parallel()
+		for _, f := range []run.Failure{
+			{Class: run.ClassTestFailed, Status: run.StatusFailed},
+			{Class: run.ClassTimeout, Status: run.StatusTimedOut},
+			{Class: run.ClassInfraError, Status: run.StatusFailed, Permanent: true},
+		} {
+			s := newStore(t)
+			r := mustClaim(t, s)
+			f.Attempt, f.Reason = r.Attempt, "because"
+
+			got, err := s.Fail(t.Context(), r.ID, f, retry3)
+			if err != nil {
+				t.Fatalf("Fail(%+v) error = %v", f, err)
+			}
+			if got.Status != f.Status || got.Attempt != 0 || got.Class != f.Class || got.Reason != "because" {
+				t.Errorf("Fail(%+v) = %+v, want %s on attempt 0 with its class and reason", f, got, f.Status)
+			}
+			if _, ok, err := s.Claim(t.Context(), time.Minute); err != nil || ok {
+				t.Errorf("Claim() after Fail(%+v) = %t, %v, want nothing to claim", f, ok, err)
+			}
+		}
+	})
+
+	t.Run("attempts run out", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+		for attempt := range retry3.MaxAttempts - 1 {
+			got, err := s.Fail(t.Context(), r.ID, infra(attempt), retry3)
+			if err != nil || got.Status != run.StatusQueued || got.Attempt != attempt+1 {
+				t.Fatalf("Fail(attempt %d) = %+v, %v, want queued on attempt %d", attempt, got, err, attempt+1)
+			}
+			if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || !ok {
+				t.Fatalf("Claim() = %+v, %t, %v, want the requeued run", l.Run, ok, err)
+			}
+		}
+		last := retry3.MaxAttempts - 1
+		got, err := s.Fail(t.Context(), r.ID, infra(last), retry3)
+		if err != nil {
+			t.Fatalf("Fail(last attempt) error = %v", err)
+		}
+		if got.Status != run.StatusFailed || got.Attempt != last || got.Class != run.ClassInfraError {
+			t.Errorf("Fail(last attempt) = %+v, want failed on attempt %d, infra_error", got, last)
+		}
+	})
+
+	t.Run("the zero policy never retries", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+		got, err := s.Fail(t.Context(), r.ID, infra(0), noRetry)
+		if err != nil || got.Status != run.StatusFailed {
+			t.Fatalf("Fail() = %+v, %v, want failed", got, err)
+		}
+	})
+
+	t.Run("a requeued run waits out its backoff", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+		// The wait is random up to the bound, an hour: it's over in the
+		// first second with a chance of 1 in 3600.
+		hour := run.RetryPolicy{MaxAttempts: 3, BaseDelay: time.Hour, MaxDelay: time.Hour}
+		if _, err := s.Fail(t.Context(), r.ID, infra(0), hour); err != nil {
+			t.Fatalf("Fail() error = %v", err)
+		}
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || ok {
+			t.Fatalf("Claim() during backoff = %+v, %t, %v, want nothing", l.Run, ok, err)
+		}
+		assertStatus(t, s, r.ID, run.StatusQueued)
+
+		// Another run isn't held up by it.
+		other := mustCreate(t, s)
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || !ok || l.Run.ID != other.ID {
+			t.Fatalf("Claim() = %+v, %t, %v, want the other run %s", l.Run, ok, err, other.ID)
+		}
+	})
+
+	t.Run("fail only the attempt that's running", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+		if _, err := s.Fail(t.Context(), r.ID, infra(0), retry3); err != nil {
+			t.Fatalf("Fail() error = %v", err)
+		}
+		// Queued: nothing to fail.
+		if _, err := s.Fail(t.Context(), r.ID, infra(1), retry3); !errors.Is(err, run.ErrStatusConflict) {
+			t.Errorf("Fail() of a queued run error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || !ok {
+			t.Fatalf("Claim() = %+v, %t, %v", l.Run, ok, err)
+		}
+		// Running again, on attempt 1: a failure of attempt 0 is stale.
+		_, err := s.Fail(t.Context(), r.ID, infra(0), retry3)
+		if !errors.Is(err, run.ErrStatusConflict) {
+			t.Errorf("Fail() of a past attempt error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		assertStatus(t, s, r.ID, run.StatusRunning)
+
+		if _, err := s.Fail(t.Context(), uuid.NewString(), infra(0), retry3); !errors.Is(err, run.ErrNotFound) {
+			t.Errorf("Fail() of a missing run error = %v, want %v", err, run.ErrNotFound)
+		}
+		if _, err := s.Fail(t.Context(), r.ID, run.Failure{Class: "nonsense", Status: run.StatusFailed}, retry3); err == nil {
+			t.Error("Fail() with an invalid class error = nil")
+		}
+		if _, err := s.Fail(t.Context(), r.ID, run.Failure{Attempt: 1, Class: run.ClassInfraError, Status: run.StatusSucceeded}, retry3); err == nil {
+			t.Error("Fail() to succeeded error = nil")
+		}
+	})
+
+	t.Run("a report of a past attempt is a conflict", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+		if _, err := s.Fail(t.Context(), r.ID, infra(0), retry3); err != nil {
+			t.Fatalf("Fail() error = %v", err)
+		}
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || !ok {
+			t.Fatalf("Claim() = %+v, %t, %v", l.Run, ok, err)
+		}
+
+		err := s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded, Attempt: 0})
+		if !errors.Is(err, run.ErrStatusConflict) {
+			t.Fatalf("Finish() of attempt 0 error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		assertStatus(t, s, r.ID, run.StatusRunning)
+		if err := s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded, Attempt: 1}); err != nil {
+			t.Fatalf("Finish() of attempt 1 error = %v", err)
+		}
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID() error = %v", err)
+		}
+		// The failure of the earlier attempt is history, not the run's.
+		if got.Status != run.StatusSucceeded || got.Class != "" || got.Reason != "" || got.Attempt != 1 {
+			t.Errorf("GetByID() = %+v, want succeeded on attempt 1 without class or reason", got)
+		}
+	})
+
+	t.Run("a run that succeeds on a later attempt keeps no failure", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+		if _, err := s.Fail(t.Context(), r.ID, infra(0), retry3); err != nil {
+			t.Fatalf("Fail() error = %v", err)
+		}
+		if _, ok, err := s.Claim(t.Context(), time.Minute); err != nil || !ok {
+			t.Fatalf("Claim() = %t, %v", ok, err)
+		}
+		if err := s.Transition(t.Context(), r.ID, run.StatusRunning, run.StatusSucceeded); err != nil {
+			t.Fatalf("Transition() error = %v", err)
+		}
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil || got.Class != "" || got.Reason != "" || got.Attempt != 1 {
+			t.Errorf("GetByID() = %+v, %v, want succeeded on attempt 1 without class or reason", got, err)
+		}
+	})
+
+	t.Run("finish records the failure class", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+		o := run.Outcome{Status: run.StatusFailed, Class: run.ClassTestFailed}
+		if err := s.Finish(t.Context(), r.ID, o); err != nil {
+			t.Fatalf("Finish() error = %v", err)
+		}
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil || got.Class != run.ClassTestFailed {
+			t.Fatalf("GetByID() = %+v, %v, want class test_failed", got, err)
+		}
+
+		r = mustClaim(t, s)
+		err = s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusFailed, Class: "nonsense"})
+		if err == nil {
+			t.Error("Finish() with an invalid class error = nil")
+		}
+	})
+
+	t.Run("reap requeues a run that has attempts left", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaimFor(t, s, shortLease)
+		expire()
+
+		reaped, err := s.Reap(t.Context(), retry3)
+		if err != nil {
+			t.Fatalf("Reap() error = %v", err)
+		}
+		if len(reaped) != 1 {
+			t.Fatalf("Reap() = %v, want run %s", ids(reaped), r.ID)
+		}
+		got := reaped[0]
+		if got.Status != run.StatusQueued || got.Attempt != 1 || got.Class != run.ClassInfraError || got.Reason != run.ReasonLeaseExpired {
+			t.Errorf("Reap() run = %+v, want queued, attempt 1, infra_error, %q", got, run.ReasonLeaseExpired)
+		}
+		stored, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID() error = %v", err)
+		}
+		assertSameRun(t, "GetByID", stored, got)
+
+		// Reaped once: not again, and the next attempt can be claimed.
+		if again, err := s.Reap(t.Context(), retry3); err != nil || len(again) != 0 {
+			t.Errorf("second Reap() = %v, %v, want nothing", ids(again), err)
+		}
+		l, ok, err := s.Claim(t.Context(), time.Minute)
+		if err != nil || !ok || l.Run.ID != r.ID || l.Run.Attempt != 1 {
+			t.Fatalf("Claim() = %+v, %t, %v, want run %s on attempt 1", l.Run, ok, err, r.ID)
+		}
+	})
+
+	t.Run("reap times out a run that has none left", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaimFor(t, s, shortLease)
+		policy := run.RetryPolicy{MaxAttempts: 2}
+		expire()
+		if reaped, err := s.Reap(t.Context(), policy); err != nil || len(reaped) != 1 || reaped[0].Status != run.StatusQueued {
+			t.Fatalf("first Reap() = %+v, %v, want the run requeued", reaped, err)
+		}
+		// The second attempt is the last.
+		l, ok, err := s.Claim(t.Context(), shortLease)
+		if err != nil || !ok || l.Run.ID != r.ID {
+			t.Fatalf("Claim() = %+v, %t, %v", l.Run, ok, err)
+		}
+		expire()
+
+		reaped, err := s.Reap(t.Context(), policy)
+		if err != nil || len(reaped) != 1 {
+			t.Fatalf("second Reap() = %v, %v, want the run", ids(reaped), err)
+		}
+		if got := reaped[0]; got.Status != run.StatusTimedOut || got.Attempt != 1 || got.Class != run.ClassInfraError {
+			t.Errorf("second Reap() run = %+v, want timed_out on attempt 1, infra_error", got)
+		}
+	})
+
+	t.Run("concurrent fails, reaps and finishes: one wins", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaimFor(t, s, shortLease)
+		expire()
+
+		const n = 12
+		var wins atomic.Int32
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				var err error
+				switch i % 3 {
+				case 0:
+					_, err = s.Fail(t.Context(), r.ID, infra(0), retry3)
+				case 1:
+					err = s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded})
+				default:
+					var reaped []run.Run
+					reaped, err = s.Reap(t.Context(), retry3)
+					if err == nil && len(reaped) == 0 {
+						err = run.ErrStatusConflict
+					}
+				}
+				switch {
+				case err == nil:
+					wins.Add(1)
+				case !errors.Is(err, run.ErrStatusConflict):
+					t.Errorf("call %d error = %v, want nil or %v", i, err, run.ErrStatusConflict)
+				}
+			})
+		}
+		wg.Wait()
+		if got := wins.Load(); got != 1 {
+			t.Fatalf("%d calls moved the run, want exactly 1", got)
+		}
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID() error = %v", err)
+		}
+		// Requeued at most once: a second winner would have bumped it twice.
+		if got.Attempt > 1 {
+			t.Errorf("attempt = %d, want at most 1", got.Attempt)
+		}
+	})
+}
+
+// noRetry is the zero policy: no run is tried twice.
+var noRetry run.RetryPolicy
+
+// retry3 gives a run three attempts, with no wait between them.
+var retry3 = run.RetryPolicy{MaxAttempts: 3}
+
+// infra is an infrastructure failure of attempt, ending in failed if it
+// isn't retried.
+func infra(attempt int) run.Failure {
+	return run.Failure{Attempt: attempt, Class: run.ClassInfraError, Reason: "pod evicted", Status: run.StatusFailed}
 }
 
 // shortLease is a lease that's over by the time expire returns.

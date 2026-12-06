@@ -33,8 +33,10 @@ func (s *PostgresStore) GetByID(ctx context.Context, id string) (Run, error) {
 	}
 
 	r := Run{}
-	const q = "SELECT id, repo, commit_sha, status, created_at, result, COALESCE(reason, '') FROM runs WHERE id = $1"
-	err = s.pool.QueryRow(ctx, q, uid).Scan(&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &r.Result, &r.Reason)
+	const q = `
+    SELECT ` + runColumns + `, result
+    FROM runs WHERE id = $1`
+	err = s.pool.QueryRow(ctx, q, uid).Scan(append(r.scan(), &r.Result)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, ErrNotFound
 	}
@@ -47,6 +49,15 @@ func (s *PostgresStore) GetByID(ctx context.Context, id string) (Run, error) {
 		return Run{}, err
 	}
 	return r, nil
+}
+
+// runColumns are the columns of a run that scan reads, in its order. Checks
+// and the report are read apart: they're other tables or other queries.
+const runColumns = "id, repo, commit_sha, status, created_at, attempt, COALESCE(failure_class, ''), COALESCE(reason, '')"
+
+// scan returns the destinations of runColumns.
+func (r *Run) scan() []any {
+	return []any{&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &r.Attempt, &r.Class, &r.Reason}
 }
 
 // checks returns the checks of a run in the order they were created.
@@ -191,6 +202,9 @@ func (s *PostgresStore) Transition(ctx context.Context, id string, from, to Stat
     SET status      = $3::text,
         updated_at  = now(),
         lease_expires_at = NULL,
+        not_before  = NULL,
+        failure_class = CASE WHEN $3::text = 'succeeded' THEN NULL ELSE failure_class END,
+        reason      = CASE WHEN $3::text = 'succeeded' THEN NULL ELSE reason END,
         started_at  = CASE $3::text WHEN 'running' THEN now()
                                     WHEN 'queued'  THEN NULL
                                     ELSE started_at END,
@@ -206,21 +220,25 @@ func (s *PostgresStore) Transition(ctx context.Context, id string, from, to Stat
 		return nil
 	}
 
-	return s.notIn(ctx, uid, from)
+	return s.notIn(ctx, uid, from, -1)
 }
 
 // notIn explains why an UPDATE ... WHERE status = from of run uid updated
-// nothing: there is no such run, ErrNotFound, or it isn't in from,
-// ErrStatusConflict. This read is only for the error: the status may have
-// changed again since the UPDATE.
-func (s *PostgresStore) notIn(ctx context.Context, uid uuid.UUID, from Status) error {
+// nothing: there is no such run, ErrNotFound, or it isn't in from, or isn't
+// on attempt (-1: any), ErrStatusConflict. This read is only for the error:
+// the run may have changed again since the UPDATE.
+func (s *PostgresStore) notIn(ctx context.Context, uid uuid.UUID, from Status, attempt int) error {
 	var current Status
-	err := s.pool.QueryRow(ctx, "SELECT status FROM runs WHERE id = $1", uid).Scan(&current)
+	var at int
+	err := s.pool.QueryRow(ctx, "SELECT status, attempt FROM runs WHERE id = $1", uid).Scan(&current, &at)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return fmt.Errorf("run %s: read status: %w", uid, err)
+	}
+	if current == from && attempt >= 0 && at != attempt {
+		return fmt.Errorf("%w: run %s is on attempt %d, not %d", ErrStatusConflict, uid, at, attempt)
 	}
 	return fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, uid, current, from)
 }
@@ -251,8 +269,10 @@ func (s *PostgresStore) Finish(ctx context.Context, id string, o Outcome) error 
         updated_at  = now(),
         finished_at = now(),
         lease_expires_at = NULL,
-        result      = $3
-    WHERE id = $1 AND status = 'running'`
+        result      = $3,
+        failure_class = $4,
+        reason      = NULL
+    WHERE id = $1 AND status = 'running' AND attempt = $5`
 	const qDelete = "DELETE FROM checks WHERE run_id = $1"
 	// finished_at only for a terminal check status, see the CHECK on checks.
 	const qCheck = `
@@ -265,8 +285,14 @@ func (s *PostgresStore) Finish(ctx context.Context, id string, o Outcome) error 
 		result = []byte(o.Result)
 	}
 
+	// NULL for a run that succeeded, not an empty class.
+	var class *FailureClass
+	if o.Class != "" {
+		class = &o.Class
+	}
+
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, qRun, uid, o.Status, result)
+		tag, err := tx.Exec(ctx, qRun, uid, o.Status, result, class, o.Attempt)
 		if err != nil {
 			return err
 		}
@@ -288,7 +314,7 @@ func (s *PostgresStore) Finish(ctx context.Context, id string, o Outcome) error 
 	})
 	switch {
 	case errors.Is(err, errNotRunning):
-		return s.notIn(ctx, uid, StatusRunning)
+		return s.notIn(ctx, uid, StatusRunning, o.Attempt)
 	case err != nil:
 		return fmt.Errorf("finish run %s: %w", id, err)
 	}
@@ -319,19 +345,19 @@ func (s *PostgresStore) Claim(ctx context.Context, d time.Duration) (Lease, bool
     SET status           = 'running',
         updated_at       = now(),
         started_at       = now(),
+        not_before       = NULL,
         lease_expires_at = now() + $1::bigint * interval '1 microsecond'
     WHERE id = (
         SELECT id FROM runs
-        WHERE status = 'queued'
+        WHERE status = 'queued' AND (not_before IS NULL OR not_before <= now())
         ORDER BY created_at, id
         LIMIT 1
         FOR UPDATE SKIP LOCKED
     )
-    RETURNING id, repo, commit_sha, status, created_at, lease_expires_at`
+    RETURNING ` + runColumns + `, lease_expires_at`
 	var l Lease
 	r := &l.Run
-	err := s.pool.QueryRow(ctx, q, d.Microseconds()).
-		Scan(&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &l.Expires)
+	err := s.pool.QueryRow(ctx, q, d.Microseconds()).Scan(append(r.scan(), &l.Expires)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Lease{}, false, nil
 	}
@@ -350,7 +376,8 @@ func (s *PostgresStore) Claim(ctx context.Context, d time.Duration) (Lease, bool
 	return l, true, nil
 }
 
-// Reap times out the running runs whose lease has expired, see Store.Reap.
+// Reap ends the attempts of running runs whose lease has expired, see
+// Store.Reap.
 //
 // One UPDATE, no SELECT before it: its WHERE is the compare-and-swap. A
 // concurrent Finish or Transition of the same run holds its row lock; ours
@@ -358,25 +385,36 @@ func (s *PostgresStore) Claim(ctx context.Context, d time.Duration) (Lease, bool
 // running and skips it. And the other way round. The lease is compared with
 // the database's now(), the clock Claim counted it on.
 //
+// Whether the run is retried is decided per row, in the same statement, by
+// its attempt: no read of the attempt can go stale before the write.
+//
 // A NULL lease is never < now(), so a run started by Transition, which has no
 // lease, isn't reaped. It goes through runs_running_lease_idx.
-func (s *PostgresStore) Reap(ctx context.Context) ([]Run, error) {
+func (s *PostgresStore) Reap(ctx context.Context, p RetryPolicy) ([]Run, error) {
 	const q = `
     UPDATE runs
-    SET status           = 'timed_out',
+    SET status           = CASE WHEN attempt + 1 < $2::int THEN 'queued' ELSE 'timed_out' END,
+        attempt          = CASE WHEN attempt + 1 < $2::int THEN attempt + 1 ELSE attempt END,
         updated_at       = now(),
-        finished_at      = now(),
+        started_at       = CASE WHEN attempt + 1 < $2::int THEN NULL ELSE started_at END,
+        finished_at      = CASE WHEN attempt + 1 < $2::int THEN NULL ELSE now() END,
+        not_before       = CASE WHEN attempt + 1 < $2::int
+                                THEN now() + random() * least($4::bigint, $3::bigint * power(2, least(attempt, 30)))::bigint
+                                          * interval '1 microsecond' END,
         lease_expires_at = NULL,
+        failure_class    = 'infra_error',
         reason           = $1
     WHERE status = 'running' AND lease_expires_at < now()
-    RETURNING id, repo, commit_sha, status, created_at, reason`
-	rows, err := s.pool.Query(ctx, q, ReasonLeaseExpired)
+    RETURNING ` + runColumns
+	// A limit below the base would make the bound shrink: MaxBackoff's rule.
+	base, limit := p.BaseDelay.Microseconds(), max(p.MaxDelay, p.BaseDelay).Microseconds()
+	rows, err := s.pool.Query(ctx, q, ReasonLeaseExpired, p.MaxAttempts, base, limit)
 	if err != nil {
 		return nil, fmt.Errorf("reap runs: %w", err)
 	}
 	reaped, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Run, error) {
 		var r Run
-		err := row.Scan(&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &r.Reason)
+		err := row.Scan(r.scan()...)
 		r.CreatedAt = r.CreatedAt.UTC()
 		return r, err
 	})
@@ -384,7 +422,7 @@ func (s *PostgresStore) Reap(ctx context.Context) ([]Run, error) {
 		return nil, fmt.Errorf("reap runs: %w", err)
 	}
 
-	// After the commit, like in Claim: the runs are timed out whether or not
+	// After the commit, like in Claim: the runs are moved whether or not
 	// their checks can be read, and a failure here must not hide that from
 	// the caller, which reports them.
 	for i := range reaped {
@@ -393,6 +431,51 @@ func (s *PostgresStore) Reap(ctx context.Context) ([]Run, error) {
 		}
 	}
 	return reaped, nil
+}
+
+// Fail ends a failed attempt of a run or queues the next, see Store.Fail.
+//
+// Same compare-and-swap as Reap, on the status and the attempt. Whether to
+// retry is known before the statement: it depends on the failure and on the
+// attempt the caller names, which the WHERE then insists on.
+func (s *PostgresStore) Fail(ctx context.Context, id string, f Failure, p RetryPolicy) (Run, error) {
+	if err := f.validate(); err != nil {
+		return Run{}, err
+	}
+	uid, err := uuid.Parse(id)
+	if err != nil {
+		return Run{}, ErrNotFound
+	}
+
+	const q = `
+    UPDATE runs
+    SET status           = CASE WHEN $3::bool THEN 'queued' ELSE $4::text END,
+        attempt          = CASE WHEN $3::bool THEN attempt + 1 ELSE attempt END,
+        updated_at       = now(),
+        started_at       = CASE WHEN $3::bool THEN NULL ELSE started_at END,
+        finished_at      = CASE WHEN $3::bool THEN NULL ELSE now() END,
+        not_before       = CASE WHEN $3::bool
+                                THEN now() + random() * $5::bigint * interval '1 microsecond' END,
+        lease_expires_at = NULL,
+        failure_class    = $6,
+        reason           = NULLIF($7, '')
+    WHERE id = $1 AND status = 'running' AND attempt = $2
+    RETURNING ` + runColumns
+	retry := f.retries(p)
+	var r Run
+	err = s.pool.QueryRow(ctx, q, uid, f.Attempt, retry, f.Status,
+		p.MaxBackoff(f.Attempt).Microseconds(), f.Class, f.Reason).Scan(r.scan()...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Run{}, s.notIn(ctx, uid, StatusRunning, f.Attempt)
+	}
+	if err != nil {
+		return Run{}, fmt.Errorf("fail run %s: %w", id, err)
+	}
+	r.CreatedAt = r.CreatedAt.UTC()
+	if r.Checks, err = s.checks(ctx, uid); err != nil {
+		return r, err
+	}
+	return r, nil
 }
 
 // insertRun inserts r and its checks in tx and sets r.ID and r.CreatedAt to

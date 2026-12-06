@@ -19,6 +19,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/vitkarpov/agentic-ci/internal/run"
+	"github.com/vitkarpov/agentic-ci/internal/worker"
 )
 
 // Watcher finishes runs whose Job ended without the worker's report: the
@@ -27,16 +28,25 @@ import (
 // worker sends it before it exits, and the Watcher finds the run already
 // finished and does nothing.
 //
+// What it makes of a Job decides whether the run is tried again: a Job that
+// ran out of time is a timeout, and a worker's verdict is the code's, neither
+// is retried. A Job that died, was deleted or left no verdict is an
+// infrastructure failure, and the run goes back to the queue, see Store.Fail.
+//
 // It's an informer on the checks' Jobs: a watch on the API server that
 // keeps a local copy of them and calls back on every change. The callbacks
-// only queue the run ID; one goroutine takes IDs off the queue and
+// only queue the Job's name; one goroutine takes names off the queue and
 // reconciles: compares the Job with the run and moves the run. A failed
-// reconcile goes back to the queue with backoff.
+// reconcile goes back to the queue with backoff. It's the Job that's queued,
+// not the run: a run has a Job per attempt, and what an old attempt's Job
+// does is no news about the attempt that's running.
 type Watcher struct {
 	Client    kubernetes.Interface
 	Namespace string
 	Store     run.Store
 	Logger    *slog.Logger
+	// Retry is the policy infrastructure failures are retried under.
+	Retry run.RetryPolicy
 	// Resync is how often every Job is queued again, even unchanged: a
 	// reconcile that gave up gets another chance. 0 disables it.
 	Resync time.Duration
@@ -72,8 +82,10 @@ func (w *Watcher) Run(ctx context.Context) error {
 		if tomb, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 			obj = tomb.Obj
 		}
-		if job, ok := obj.(*batchv1.Job); ok && job.Labels[LabelRunID] != "" {
-			queue.Add(job.Labels[LabelRunID])
+		if job, ok := obj.(*batchv1.Job); ok {
+			if _, _, ok := ParseJobName(job.Name); ok {
+				queue.Add(job.Name)
+			}
 		}
 	}
 	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -109,31 +121,36 @@ func (w *Watcher) Run(ctx context.Context) error {
 	return nil
 }
 
-// next reconciles one run ID from the queue. It reports false once the queue
+// next reconciles one Job name from the queue. It reports false once the queue
 // is shut down.
 func (w *Watcher) next(ctx context.Context, queue workqueue.TypedRateLimitingInterface[string], lister batchlisters.JobLister) bool {
-	id, shutdown := queue.Get()
+	name, shutdown := queue.Get()
 	if shutdown {
 		return false
 	}
-	defer queue.Done(id)
+	defer queue.Done(name)
 
-	err := w.reconcile(ctx, lister, id)
+	err := w.reconcile(ctx, lister, name)
 	switch {
 	case err == nil:
-		queue.Forget(id)
-	case queue.NumRequeues(id) < maxRetries:
-		w.Logger.Warn("reconcile run, will retry", "run_id", id, "error", err)
-		queue.AddRateLimited(id)
+		queue.Forget(name)
+	case queue.NumRequeues(name) < maxRetries:
+		w.Logger.Warn("reconcile job, will retry", "job", name, "error", err)
+		queue.AddRateLimited(name)
 	default:
-		w.Logger.Error("reconcile run, giving up", "run_id", id, "error", err)
-		queue.Forget(id)
+		w.Logger.Error("reconcile job, giving up", "job", name, "error", err)
+		queue.Forget(name)
 	}
 	return true
 }
 
-// reconcile finishes run id if it's still running and its Job has ended.
-func (w *Watcher) reconcile(ctx context.Context, lister batchlisters.JobLister, id string) error {
+// reconcile ends the attempt of a run that the Job called name belongs to, if
+// the run is still running that attempt and the Job has ended.
+func (w *Watcher) reconcile(ctx context.Context, lister batchlisters.JobLister, name string) error {
+	id, attempt, ok := ParseJobName(name)
+	if !ok {
+		return nil
+	}
 	// The run first: if the worker's report finished it, which is the
 	// usual case, there's nothing to look at.
 	r, err := w.Store.GetByID(ctx, id)
@@ -143,62 +160,104 @@ func (w *Watcher) reconcile(ctx context.Context, lister batchlisters.JobLister, 
 	if err != nil {
 		return err
 	}
-	if r.Status != run.StatusRunning {
+	// A Job of an attempt the run has left, e.g. kept until its TTL, says
+	// nothing about the attempt that's running now.
+	if r.Status != run.StatusRunning || r.Attempt != attempt {
 		return nil
 	}
 
-	log := w.Logger.With("run_id", id, "job", JobName(id))
-	to, why, err := w.outcome(ctx, lister, id)
-	if err != nil || to == "" {
+	log := w.Logger.With("run_id", id, "job", name, "attempt", attempt)
+	v, err := w.verdict(ctx, lister, name)
+	if err != nil || v.empty() {
 		return err
 	}
 
-	err = w.Store.Transition(ctx, id, run.StatusRunning, to)
+	switch {
+	case v.finish != nil:
+		v.finish.Attempt = attempt
+		err = w.Store.Finish(ctx, id, *v.finish)
+	default:
+		v.fail.Attempt = attempt
+		var got run.Run
+		if got, err = w.Store.Fail(ctx, id, *v.fail, w.Retry); err == nil && got.Status == run.StatusQueued {
+			log.Warn("run queued again", "class", v.fail.Class, "why", v.why, "next_attempt", got.Attempt)
+			return nil
+		}
+	}
 	switch {
 	case errors.Is(err, run.ErrStatusConflict):
-		// The report, or a cancel, got there between our read and now.
+		// The report, a cancel, or the reaper got there between our read and
+		// now.
 		log.Info("run finished meanwhile", "error", err)
 		return nil
 	case err != nil:
 		return err
 	}
-	log.Info("run finished by its job", "status", to, "why", why)
+	log.Info("run finished by its job", "why", v.why)
 	return nil
 }
 
-// outcome is the status of run id according to its Job, and why; "" if the
-// Job is still running.
-func (w *Watcher) outcome(ctx context.Context, lister batchlisters.JobLister, id string) (run.Status, string, error) {
-	job, err := lister.Jobs(w.Namespace).Get(JobName(id))
+// verdict is what a Job's end means for its run: exactly one of finish, the
+// worker told how the run ended, or fail, the attempt failed without it.
+type verdict struct {
+	finish *run.Outcome
+	fail   *run.Failure
+	why    string
+}
+
+func (v verdict) empty() bool { return v.finish == nil && v.fail == nil }
+
+// verdict reads the end of the Job called name. The zero verdict means the Job
+// is still running.
+func (w *Watcher) verdict(ctx context.Context, lister batchlisters.JobLister, name string) (verdict, error) {
+	job, err := lister.Jobs(w.Namespace).Get(name)
 	if apierrors.IsNotFound(err) {
 		// Deleted before it finished: by hand, or by the TTL controller
 		// while we were down. Nothing will report on it now.
-		return run.StatusFailed, "job deleted", nil
+		return infraFailure("job deleted"), nil
 	}
 	if err != nil {
-		return "", "", err
+		return verdict{}, err
 	}
 
 	switch cond := finished(job); cond {
 	case batchv1.JobFailed:
 		reason := conditionReason(job, cond)
+		why := "job failed: " + reason
 		if reason == batchv1.JobReasonDeadlineExceeded {
-			return run.StatusTimedOut, "job failed: " + reason, nil
+			// A check that ran out of time runs out of time again.
+			return verdict{fail: &run.Failure{Class: run.ClassTimeout, Reason: why, Status: run.StatusTimedOut}, why: why}, nil
 		}
-		return run.StatusFailed, "job failed: " + reason, nil
+		return infraFailure(why), nil
 	case batchv1.JobComplete:
 		// Complete without a report: it didn't get through. The status
 		// is in the termination message; the steps are lost.
-		status, err := w.terminationMessage(ctx, job)
+		msg, err := w.terminationMessage(ctx, job)
 		if err != nil {
-			return "", "", err
+			return verdict{}, err
 		}
-		if status == "passed" {
-			return run.StatusSucceeded, "no report, termination message: " + status, nil
+		why := "no report, termination message: " + msg
+		switch worker.Status(msg) {
+		case worker.StatusPassed:
+			return verdict{finish: &run.Outcome{Status: run.StatusSucceeded}, why: why}, nil
+		case worker.StatusFailed:
+			return verdict{finish: &run.Outcome{Status: run.StatusFailed, Class: run.ClassTestFailed}, why: why}, nil
+		case worker.StatusTimedOut:
+			return verdict{finish: &run.Outcome{Status: run.StatusTimedOut, Class: run.ClassTimeout}, why: why}, nil
+		case worker.StatusError:
+			// As the API takes the worker's own report of an error.
+			return verdict{finish: &run.Outcome{Status: run.StatusFailed, Class: run.ClassInfraError}, why: why}, nil
 		}
-		return run.StatusFailed, "no report, termination message: " + status, nil
+		// No verdict at all, e.g. the Pod is gone: nobody knows how the
+		// checks went, and it isn't the code's fault.
+		return infraFailure(why), nil
 	}
-	return "", "", nil
+	return verdict{}, nil
+}
+
+// infraFailure is the verdict for an attempt that died without a word.
+func infraFailure(why string) verdict {
+	return verdict{fail: &run.Failure{Class: run.ClassInfraError, Reason: why, Status: run.StatusFailed}, why: why}
 }
 
 // terminationMessage is the worker's status from the termination message of

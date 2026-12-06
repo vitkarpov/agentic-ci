@@ -31,7 +31,9 @@ const (
 )
 
 // transitions is the lifecycle graph from docs/run-lifecycle.md. Terminal
-// statuses have no way out: a retry is a new run.
+// statuses have no way out: a run that has ended is rerun as a new run. The
+// automatic retry of an infrastructure failure happens before it ends, as
+// running -> queued, see Store.Fail.
 var transitions = map[Status][]Status{
 	StatusQueued:  {StatusRunning, StatusCancelled, StatusFailed},
 	StatusRunning: {StatusSucceeded, StatusFailed, StatusCancelled, StatusTimedOut, StatusQueued},
@@ -71,10 +73,114 @@ type Run struct {
 	// report (the Job failed, was deleted). Postgres stores it as jsonb, so
 	// it comes back with the same content but not the same bytes.
 	Result json.RawMessage `json:"result,omitempty"`
-	// Reason says why the control plane ended the run, when the worker didn't
-	// report it: "" for a run that finished by its worker's report or isn't
-	// finished. See Store.Reap.
+	// Attempt is the try of the run: 0 for the first, one more after every
+	// requeue. A Job, a token and a report belong to one attempt, and the
+	// store refuses those of another, see Store.Finish.
+	Attempt int `json:"attempt"`
+	// Class says what kind of failure the run's last failed attempt was, ""
+	// if it hasn't failed: a run that ended failed or timed out has the class
+	// of its end, a queued one the class of the attempt it's retried for.
+	Class FailureClass `json:"failure_class,omitempty"`
+	// Reason says why the control plane ended the attempt, when the worker
+	// didn't report it, e.g. "lease expired". Like Class it stays on a
+	// requeued run, and is "" once the run ends with the worker's report.
 	Reason string `json:"reason,omitempty"`
+}
+
+// FailureClass says whose fault a failed attempt was, which decides whether
+// trying again can help.
+type FailureClass string
+
+// Failure classes.
+const (
+	// ClassInfraError means the attempt failed for a reason outside the
+	// checked code: the Pod died, the Job was deleted, the worker vanished.
+	// Another attempt may well pass, so it's the only class that's retried.
+	ClassInfraError FailureClass = "infra_error"
+	// ClassTestFailed means the checks ran and the code didn't pass them. The
+	// same code fails again.
+	ClassTestFailed FailureClass = "test_failed"
+	// ClassTimeout means the attempt ran out of time. A hung check hangs
+	// again, so it isn't retried either.
+	ClassTimeout FailureClass = "timeout"
+)
+
+// Valid reports whether c is a class the store accepts.
+func (c FailureClass) Valid() bool {
+	switch c {
+	case ClassInfraError, ClassTestFailed, ClassTimeout:
+		return true
+	}
+	return false
+}
+
+// RetryPolicy says how often a run is tried again after an infrastructure
+// failure, and how long it waits first: exponential backoff with full
+// jitter, see
+// https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/.
+// The zero value never retries.
+type RetryPolicy struct {
+	// MaxAttempts is how many attempts a run gets in all, the first included.
+	MaxAttempts int
+	// BaseDelay is the longest wait before the first retry; the bound doubles
+	// with every attempt up to MaxDelay. The wait itself is random between 0
+	// and the bound, so runs that failed together don't come back together.
+	// 0 means no wait.
+	BaseDelay time.Duration
+	// MaxDelay caps the bound.
+	MaxDelay time.Duration
+}
+
+// CanRetry reports whether attempt, which failed, has a successor.
+func (p RetryPolicy) CanRetry(attempt int) bool {
+	return attempt+1 < p.MaxAttempts
+}
+
+// MaxBackoff is the bound of the random wait before the attempt after
+// attempt, which failed: BaseDelay * 2^attempt, at most MaxDelay.
+func (p RetryPolicy) MaxBackoff(attempt int) time.Duration {
+	if p.BaseDelay <= 0 {
+		return 0
+	}
+	limit := max(p.MaxDelay, p.BaseDelay)
+	d := p.BaseDelay
+	for i := 0; i < attempt && d < limit; i++ {
+		d *= 2
+	}
+	return min(d, limit)
+}
+
+// Failure is a failed attempt of a run, see Store.Fail.
+type Failure struct {
+	// Attempt is the attempt that failed. A run that has moved on to another
+	// is none of this failure's business.
+	Attempt int
+	// Class is what kind of failure it was.
+	Class FailureClass
+	// Reason is the detail for people, e.g. "job failed: OOMKilled".
+	Reason string
+	// Status is the final status if the run isn't tried again: StatusFailed
+	// or StatusTimedOut.
+	Status Status
+	// Permanent forbids a retry of an infrastructure failure that another
+	// attempt can't fix, e.g. a Job the cluster rejects as invalid.
+	Permanent bool
+}
+
+// validate checks what both stores check before touching a run.
+func (f Failure) validate() error {
+	if !f.Class.Valid() {
+		return fmt.Errorf("invalid failure class %q", f.Class)
+	}
+	if f.Status != StatusFailed && f.Status != StatusTimedOut {
+		return fmt.Errorf("%w: running -> %s: not a failure status", ErrInvalidTransition, f.Status)
+	}
+	return nil
+}
+
+// retries reports whether a failure is followed by another attempt under p.
+func (f Failure) retries(p RetryPolicy) bool {
+	return f.Class == ClassInfraError && !f.Permanent && p.CanRetry(f.Attempt)
 }
 
 // Outcome is how a run ended, see Store.Finish.
@@ -86,12 +192,21 @@ type Outcome struct {
 	Checks []Check
 	// Result is stored as Run.Result. Nil or valid JSON.
 	Result json.RawMessage
+	// Attempt is the attempt the outcome is of. A run that has been requeued
+	// meanwhile is on another attempt, and the outcome is stale.
+	Attempt int
+	// Class is why the run didn't succeed, "" if it did. Not retried: an
+	// outcome is final, see Store.Fail for the failures that are.
+	Class FailureClass
 }
 
 // validate checks what both stores check before touching a run.
 func (o Outcome) validate() error {
 	if !o.Status.Terminal() {
 		return fmt.Errorf("%w: running -> %s: not a final status", ErrInvalidTransition, o.Status)
+	}
+	if o.Class != "" && !o.Class.Valid() {
+		return fmt.Errorf("invalid failure class %q", o.Class)
 	}
 	if err := uniqueChecks(o.Checks); err != nil {
 		return err
@@ -199,7 +314,8 @@ type Store interface {
 	// Claim takes the oldest queued run, by CreatedAt and then ID, for a
 	// worker: moves it to running and leases it for d from now. It returns
 	// the lease, with the run as GetByID would after the claim, and true,
-	// or false if no run is queued.
+	// or false if no run is queued. A run requeued by Fail or Reap waits out
+	// its backoff first: until then it counts as not queued.
 	//
 	// Concurrent calls never claim the same run, and don't wait for each
 	// other: each takes the oldest run nobody else is claiming. It returns
@@ -213,20 +329,40 @@ type Store interface {
 	//
 	// It returns ErrInvalidTransition if o.Status isn't terminal,
 	// ErrDuplicateCheck if two of o.Checks share a name, ErrNotFound if there
-	// is no such run and ErrStatusConflict if it isn't running.
+	// is no such run and ErrStatusConflict if it isn't running, or is on an
+	// attempt other than o.Attempt: the outcome is of a try that's been
+	// given up on. A finished run has no failure Reason: it's the worker's
+	// report now, not the control plane's call.
 	Finish(ctx context.Context, id string, o Outcome) error
 
-	// Reap moves every running run whose lease has expired to
-	// StatusTimedOut, with Reason ReasonLeaseExpired, and returns them as
-	// GetByID would after. No run is reaped before its lease is over, and a
-	// run that isn't running, or has no lease because Transition, not Claim,
-	// started it, is left alone.
+	// Fail records that attempt f.Attempt of the running run failed, and
+	// either ends the run or queues it for another attempt, atomically.
+	//
+	// If f is an infrastructure failure (ClassInfraError, not Permanent) and
+	// p has attempts left, the run goes back to queued: Attempt + 1, no
+	// lease, and Claim leaves it alone for a random time up to
+	// p.MaxBackoff. Otherwise it ends in f.Status. Either way it has f's
+	// Class and Reason. It returns the run as GetByID would after.
+	//
+	// It's a compare-and-swap on the status and the attempt, like Finish: of
+	// concurrent Fail, Finish, Transition and Reap of one attempt, exactly
+	// one moves the run, and the others get ErrStatusConflict. It returns
+	// ErrNotFound if there is no such run.
+	Fail(ctx context.Context, id string, f Failure, p RetryPolicy) (Run, error)
+
+	// Reap ends the attempt of every running run whose lease has expired,
+	// with Reason ReasonLeaseExpired and Class ClassInfraError: as Fail does
+	// under p, it requeues the run if p has attempts left, and otherwise
+	// moves it to StatusTimedOut. It returns them as GetByID would after. No
+	// run is reaped before its lease is over, and a run that isn't running,
+	// or has no lease because Transition, not Claim, started it, is left
+	// alone.
 	//
 	// Like Transition from StatusRunning and Finish, it's a compare-and-swap
 	// per run: of a concurrent Reap and Finish, Transition or Reap, exactly
 	// one moves the run, and the others skip it. It returns the runs it
 	// moved, none if there's nothing to reap.
-	Reap(ctx context.Context) ([]Run, error)
+	Reap(ctx context.Context, p RetryPolicy) ([]Run, error)
 }
 
 // ReasonLeaseExpired is the Reason of a run Store.Reap timed out: its worker

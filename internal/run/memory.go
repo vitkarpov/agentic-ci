@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"time"
@@ -23,6 +24,8 @@ type MemoryStore struct {
 	// run only has an entry while it's running, as in Postgres, where Transition
 	// and Finish clear lease_expires_at.
 	leases map[string]time.Time
+	// notBefore maps the ID of a requeued run to the end of its backoff.
+	notBefore map[string]time.Time
 }
 
 // NewMemoryStore returns an empty MemoryStore.
@@ -31,6 +34,7 @@ func NewMemoryStore() *MemoryStore {
 		runs:       make(map[string]Run),
 		deliveries: make(map[string]string),
 		leases:     make(map[string]time.Time),
+		notBefore:  make(map[string]time.Time),
 	}
 }
 
@@ -143,8 +147,16 @@ func (s *MemoryStore) Transition(_ context.Context, id string, from, to Status) 
 		return fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, r.ID, r.Status, from)
 	}
 	r.Status = to
+	if to == StatusSucceeded {
+		// Whatever failed in an earlier attempt, the run didn't.
+		r.Class, r.Reason = "", ""
+	}
+	if from == StatusRunning && to == StatusQueued {
+		r.Attempt++
+	}
 	s.runs[r.ID] = r
 	delete(s.leases, r.ID)
+	delete(s.notBefore, r.ID)
 	return nil
 }
 
@@ -169,7 +181,12 @@ func (s *MemoryStore) Finish(_ context.Context, id string, o Outcome) error {
 	if r.Status != StatusRunning {
 		return fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, r.ID, r.Status, StatusRunning)
 	}
+	if r.Attempt != o.Attempt {
+		return fmt.Errorf("%w: run %s is on attempt %d, not %d", ErrStatusConflict, r.ID, r.Attempt, o.Attempt)
+	}
 	r.Status = o.Status
+	r.Class = o.Class
+	r.Reason = ""
 	if o.Checks != nil {
 		r.Checks = cloneChecks(o.Checks)
 	}
@@ -191,10 +208,14 @@ func (s *MemoryStore) Claim(_ context.Context, d time.Duration) (Lease, bool, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now()
 	var oldest Run
 	found := false
 	for _, r := range s.runs {
-		if r.Status == StatusQueued && (!found || queuedBefore(r, oldest)) {
+		if r.Status != StatusQueued || now.Before(s.notBefore[r.ID]) {
+			continue
+		}
+		if !found || queuedBefore(r, oldest) {
 			oldest, found = r, true
 		}
 	}
@@ -203,6 +224,7 @@ func (s *MemoryStore) Claim(_ context.Context, d time.Duration) (Lease, bool, er
 	}
 	oldest.Status = StatusRunning
 	s.runs[oldest.ID] = oldest
+	delete(s.notBefore, oldest.ID)
 
 	oldest = cloned(oldest)
 	// Microseconds in UTC, like timestamptz.
@@ -211,10 +233,10 @@ func (s *MemoryStore) Claim(_ context.Context, d time.Duration) (Lease, bool, er
 	return Lease{Run: oldest, Expires: expires}, true, nil
 }
 
-// Reap times out the running runs whose lease has expired, see Store.Reap.
-// The scan and the moves are under one lock, so a run can't be finished
-// between them.
-func (s *MemoryStore) Reap(_ context.Context) ([]Run, error) {
+// Reap ends the attempts of running runs whose lease has expired, see
+// Store.Reap. The scan and the moves are under one lock, so a run can't be
+// finished between them.
+func (s *MemoryStore) Reap(_ context.Context, p RetryPolicy) ([]Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -225,11 +247,8 @@ func (s *MemoryStore) Reap(_ context.Context) ([]Run, error) {
 		if r.Status != StatusRunning || !expires.Before(now) {
 			continue
 		}
-		r.Status = StatusTimedOut
-		r.Reason = ReasonLeaseExpired
-		s.runs[id] = r
-		delete(s.leases, id)
-		reaped = append(reaped, cloned(r))
+		f := Failure{Attempt: r.Attempt, Class: ClassInfraError, Reason: ReasonLeaseExpired, Status: StatusTimedOut}
+		reaped = append(reaped, s.failLocked(r, f, p))
 	}
 	// Oldest first, whatever the map's order: a stable result for callers
 	// and tests.
@@ -240,6 +259,51 @@ func (s *MemoryStore) Reap(_ context.Context) ([]Run, error) {
 		return 1
 	})
 	return reaped, nil
+}
+
+// Fail ends a failed attempt of a run or queues the next, see Store.Fail.
+func (s *MemoryStore) Fail(_ context.Context, id string, f Failure, p RetryPolicy) (Run, error) {
+	if err := f.validate(); err != nil {
+		return Run{}, err
+	}
+	uid, err := uuid.Parse(id)
+	if err != nil {
+		return Run{}, ErrNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	r, ok := s.runs[uid.String()]
+	if !ok {
+		return Run{}, ErrNotFound
+	}
+	if r.Status != StatusRunning {
+		return Run{}, fmt.Errorf("%w: run %s is %s, not %s", ErrStatusConflict, r.ID, r.Status, StatusRunning)
+	}
+	if r.Attempt != f.Attempt {
+		return Run{}, fmt.Errorf("%w: run %s is on attempt %d, not %d", ErrStatusConflict, r.ID, r.Attempt, f.Attempt)
+	}
+	return s.failLocked(r, f, p), nil
+}
+
+// failLocked applies f to the running run r and returns the stored run. For
+// Reap, whose retry rule is per run, it's the same rule as f.retries.
+// s.mu must be held for writing.
+func (s *MemoryStore) failLocked(r Run, f Failure, p RetryPolicy) Run {
+	r.Class, r.Reason = f.Class, f.Reason
+	delete(s.leases, r.ID)
+	if f.retries(p) {
+		r.Status = StatusQueued
+		r.Attempt++
+		// Full jitter: uniform in [0, bound], like Postgres' random().
+		bound := p.MaxBackoff(f.Attempt)
+		s.notBefore[r.ID] = time.Now().Add(time.Duration(rand.Float64() * float64(bound))) //nolint:gosec // jitter, not a secret
+	} else {
+		r.Status = f.Status
+	}
+	s.runs[r.ID] = r
+	return cloned(r)
 }
 
 // queuedBefore reports whether a comes before b in the queue: older first,

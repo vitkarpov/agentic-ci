@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -24,6 +26,8 @@ import (
 const (
 	LabelApp   = "app.kubernetes.io/name"
 	LabelRunID = "agentic-ci.dev/run-id"
+	// LabelAttempt is the attempt of the run the Job is for.
+	LabelAttempt = "agentic-ci.dev/attempt"
 
 	appName = "agentic-ci-check"
 )
@@ -73,12 +77,43 @@ func DefaultResources() corev1.ResourceRequirements {
 	}
 }
 
-// JobName is the name of the Job of run id. It's derived from the run, not
-// generated: creating the Job again for the same run, after a dispatcher
-// restart, finds the existing one instead of starting a second.
-func JobName(runID string) string {
-	return "run-" + runID
+// JobName is the name of the Job of an attempt of run id. It's derived from
+// the run, not generated: creating the Job again for the same attempt, after
+// a dispatcher restart, finds the existing one instead of starting a second.
+// And every attempt has a Job of its own, so a run queued again doesn't find
+// the finished Job of the attempt before. The first attempt is "run-<id>",
+// as before attempts existed.
+func JobName(runID string, attempt int) string {
+	if attempt == 0 {
+		return "run-" + runID
+	}
+	return "run-" + runID + "-" + strconv.Itoa(attempt)
 }
+
+// ParseJobName is the run ID and the attempt a Job name was made of, see
+// JobName. ok is false for any other name.
+func ParseJobName(name string) (runID string, attempt int, ok bool) {
+	rest, found := strings.CutPrefix(name, "run-")
+	if !found || len(rest) < uuidLen {
+		return "", 0, false
+	}
+	runID, rest = rest[:uuidLen], rest[uuidLen:]
+	if _, err := uuid.Parse(runID); err != nil {
+		return "", 0, false
+	}
+	if rest == "" {
+		return runID, 0, true
+	}
+	n, found := strings.CutPrefix(rest, "-")
+	attempt, err := strconv.Atoi(n)
+	if !found || err != nil || attempt <= 0 || JobName(runID, attempt) != name {
+		return "", 0, false
+	}
+	return runID, attempt, true
+}
+
+// uuidLen is the length of a UUID in canonical text form.
+const uuidLen = 36
 
 // ActiveDeadline is the Job's activeDeadlineSeconds for s.
 func (s Spec) ActiveDeadline() time.Duration {
@@ -88,12 +123,13 @@ func (s Spec) ActiveDeadline() time.Duration {
 // Job returns the Job that checks r.
 func (s Spec) Job(r run.Run) *batchv1.Job {
 	labels := map[string]string{
-		LabelApp:   appName,
-		LabelRunID: r.ID,
+		LabelApp:     appName,
+		LabelRunID:   r.ID,
+		LabelAttempt: strconv.Itoa(r.Attempt),
 	}
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      JobName(r.ID),
+			Name:      JobName(r.ID, r.Attempt),
 			Namespace: s.Namespace,
 			Labels:    labels,
 		},
@@ -137,13 +173,13 @@ func (s Spec) podSpec(r run.Run) corev1.PodSpec {
 				"-commit=" + r.Commit,
 				"-timeout=" + s.Timeout.String(),
 				"-status-file=" + corev1.TerminationMessagePathDefault,
-				"-result-url=" + s.ResultURL(r.ID),
+				"-result-url=" + s.ResultURL(r.ID, r.Attempt),
 			},
 			// A literal, not a Secret: there are no Secrets in this
 			// namespace on purpose (the chart's templates/policy.yaml). It's readable by
 			// whoever can read Jobs here, which is the control plane and
 			// admins, and it's only good for this run while it runs.
-			Env:       []corev1.EnvVar{{Name: worker.TokenEnv, Value: runtoken.New(s.TokenKey, r.ID)}},
+			Env:       []corev1.EnvVar{{Name: worker.TokenEnv, Value: runtoken.New(s.TokenKey, r.ID, r.Attempt)}},
 			Resources: s.Resources,
 			SecurityContext: &corev1.SecurityContext{
 				AllowPrivilegeEscalation: ptr(false),
@@ -155,9 +191,11 @@ func (s Spec) podSpec(r run.Run) corev1.PodSpec {
 	}
 }
 
-// ResultURL is where the worker of run id reports its result.
-func (s Spec) ResultURL(id string) string {
-	return strings.TrimSuffix(s.ControlPlaneURL, "/") + "/runs/" + id + "/result"
+// ResultURL is where the worker of an attempt of run id reports its result.
+// The attempt is in the URL so the control plane can check the token without
+// reading the run, and refuse a report of an attempt the run has left.
+func (s Spec) ResultURL(id string, attempt int) string {
+	return strings.TrimSuffix(s.ControlPlaneURL, "/") + "/runs/" + id + "/result?attempt=" + strconv.Itoa(attempt)
 }
 
 // Validate reports whether s can produce a valid Job.
