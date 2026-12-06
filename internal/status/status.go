@@ -136,6 +136,9 @@ func repoSlug(cloneURL string) (string, bool) {
 func describe(r run.Run) (state, desc string) {
 	switch r.Status {
 	case run.StatusQueued:
+		if r.Attempt > 0 {
+			return statePending, fmt.Sprintf("Queued again after an infrastructure failure (attempt %d)", r.Attempt+1)
+		}
 		return statePending, "Queued"
 	case run.StatusRunning:
 		return statePending, "Running checks"
@@ -214,11 +217,23 @@ func (s Store) Claim(ctx context.Context, d time.Duration) (run.Lease, bool, err
 	return l, ok, err
 }
 
-// Reap posts "timed out" for every run it timed out. They come back whole, so
-// there's no read to report them. Reported even if Reap failed halfway: the
-// runs it did return are timed out in the store.
-func (s Store) Reap(ctx context.Context) ([]run.Run, error) {
-	reaped, err := s.Store.Reap(ctx)
+// Fail posts the status the run was left in: "queued again" if it's tried
+// once more, else its final one. The run comes back whole, so there's no read
+// to report it.
+func (s Store) Fail(ctx context.Context, id string, f run.Failure, p run.RetryPolicy) (run.Run, error) {
+	r, err := s.Store.Fail(ctx, id, f, p)
+	if err == nil {
+		s.Reporter.Report(ctx, r)
+	}
+	return r, err
+}
+
+// Reap posts the new status of every run it moved: "timed out", or "queued
+// again" for a run that's tried once more. They come back whole, so there's no
+// read to report them. Reported even if Reap failed halfway: the runs it did
+// return are moved in the store.
+func (s Store) Reap(ctx context.Context, p run.RetryPolicy) ([]run.Run, error) {
+	reaped, err := s.Store.Reap(ctx, p)
 	for _, r := range reaped {
 		s.Reporter.Report(ctx, r)
 	}

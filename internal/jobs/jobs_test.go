@@ -8,9 +8,14 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/vitkarpov/agentic-ci/internal/dispatch"
 	"github.com/vitkarpov/agentic-ci/internal/jobs"
 	"github.com/vitkarpov/agentic-ci/internal/run"
 	"github.com/vitkarpov/agentic-ci/internal/runtoken"
@@ -79,12 +84,12 @@ func TestJob(t *testing.T) {
 		"-commit=" + r.Commit,
 		"-timeout=5m0s",
 		"-status-file=/dev/termination-log",
-		"-result-url=http://cp:8080/runs/" + r.ID + "/result",
+		"-result-url=http://cp:8080/runs/" + r.ID + "/result?attempt=0",
 	}
 	if !slices.Equal(c.Args, wantArgs) {
 		t.Errorf("args = %q, want %q", c.Args, wantArgs)
 	}
-	wantEnv := []corev1.EnvVar{{Name: worker.TokenEnv, Value: runtoken.New(testSpec().TokenKey, r.ID)}}
+	wantEnv := []corev1.EnvVar{{Name: worker.TokenEnv, Value: runtoken.New(testSpec().TokenKey, r.ID, 0)}}
 	if !slices.Equal(c.Env, wantEnv) {
 		t.Errorf("env = %+v, want only the run token %+v", c.Env, wantEnv)
 	}
@@ -136,7 +141,7 @@ func TestExecute(t *testing.T) {
 	if err != nil || got != run.StatusRunning {
 		t.Fatalf("Execute() = %q, %v, want running, nil", got, err)
 	}
-	job, err := c.BatchV1().Jobs(ns).Get(t.Context(), jobs.JobName(r.ID), metav1.GetOptions{})
+	job, err := c.BatchV1().Jobs(ns).Get(t.Context(), jobs.JobName(r.ID, 0), metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get job: %v", err)
 	}
@@ -178,6 +183,71 @@ func TestExecuteForeignJob(t *testing.T) {
 	}
 	if got, err := newExecutor(c).Execute(t.Context(), r); err == nil {
 		t.Fatalf("Execute() = %q, nil, want error", got)
+	}
+}
+
+func TestExecuteRetryGetsItsOwnJob(t *testing.T) {
+	// The first attempt's Job is finished and still there. The run is queued
+	// again: its second attempt must get a Job of its own, not run on the
+	// finished one, and with a token the first attempt's worker can't use.
+	c := fake.NewClientset()
+	r := testRun()
+	if _, err := newExecutor(c).Execute(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	r.Attempt = 1
+	if got, err := newExecutor(c).Execute(t.Context(), r); err != nil || got != run.StatusRunning {
+		t.Fatalf("Execute() attempt 1 = %q, %v, want running, nil", got, err)
+	}
+
+	list, err := c.BatchV1().Jobs(ns).List(t.Context(), metav1.ListOptions{})
+	if err != nil || len(list.Items) != 2 {
+		t.Fatalf("jobs = %d, %v, want 2", len(list.Items), err)
+	}
+	job, err := c.BatchV1().Jobs(ns).Get(t.Context(), jobs.JobName(r.ID, 1), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get job of attempt 1: %v", err)
+	}
+	if job.Labels[jobs.LabelAttempt] != "1" {
+		t.Errorf("attempt label = %q, want 1", job.Labels[jobs.LabelAttempt])
+	}
+	c0 := job.Spec.Template.Spec.Containers[0]
+	if want := runtoken.New(testSpec().TokenKey, r.ID, 1); c0.Env[0].Value != want {
+		t.Errorf("token = %q, want the token of attempt 1", c0.Env[0].Value)
+	}
+	if want := "-result-url=http://cp:8080/runs/" + r.ID + "/result?attempt=1"; !slices.Contains(c0.Args, want) {
+		t.Errorf("args = %q, want %q", c0.Args, want)
+	}
+}
+
+func TestExecuteInvalidJobIsPermanent(t *testing.T) {
+	c := fake.NewClientset()
+	c.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewInvalid(schema.GroupKind{Group: "batch", Kind: "Job"}, "x", nil)
+	})
+	_, err := newExecutor(c).Execute(t.Context(), testRun())
+	if err == nil || !dispatch.IsPermanent(err) {
+		t.Fatalf("Execute() error = %v, want a permanent one", err)
+	}
+}
+
+func TestJobNames(t *testing.T) {
+	const id = "0196f6a2-6f5b-7c3e-9a51-6c1f0f6f2b11"
+	for _, attempt := range []int{0, 1, 2, 17} {
+		name := jobs.JobName(id, attempt)
+		gotID, gotAttempt, ok := jobs.ParseJobName(name)
+		if !ok || gotID != id || gotAttempt != attempt {
+			t.Errorf("ParseJobName(%q) = %q, %d, %t, want %q, %d", name, gotID, gotAttempt, ok, id, attempt)
+		}
+	}
+	if jobs.JobName(id, 0) != "run-"+id {
+		t.Errorf("JobName(id, 0) = %q, want the name from before attempts", jobs.JobName(id, 0))
+	}
+	for _, name := range []string{"", "run-", "run-nope", "job-" + id, "run-" + id + "-", "run-" + id + "-0",
+		"run-" + id + "-01", "run-" + id + "-x", "run-" + id + "x", "run-" + id + "-2-3"} {
+		if _, _, ok := jobs.ParseJobName(name); ok {
+			t.Errorf("ParseJobName(%q) ok, want not", name)
+		}
 	}
 }
 

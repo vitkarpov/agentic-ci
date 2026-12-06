@@ -29,6 +29,12 @@ import (
 
 var version = "dev"
 
+// retryPolicy is how infrastructure failures are retried: three attempts in
+// all, waiting a random time up to 10 s before the second and up to 20 s
+// before the third (the bound doubles, up to two minutes). A constant, not a
+// setting, like reapInterval. A check that failed or timed out is never retried.
+var retryPolicy = run.RetryPolicy{MaxAttempts: 3, BaseDelay: 10 * time.Second, MaxDelay: 2 * time.Minute}
+
 // Dispatching.
 const (
 	dispatchPoll = time.Second
@@ -115,7 +121,7 @@ func serve() error {
 	// Times out runs whose lease expired, with either executor. Not tied to
 	// DISPATCH_WORKERS: a control plane that only serves the API still cleans
 	// up. Waited for like the dispatchers.
-	reap := &reaper.Reaper{Store: store, Logger: logger.With("component", "reaper"), Interval: reapInterval}
+	reap := &reaper.Reaper{Store: store, Logger: logger.With("component", "reaper"), Interval: reapInterval, Retry: retryPolicy}
 	dispatchers.Go(func() { reap.Run(ctx) })
 	for i := range cfg.DispatchWorkers {
 		d := &dispatch.Dispatcher{
@@ -124,6 +130,7 @@ func serve() error {
 			Logger:   logger.With("dispatcher", i),
 			Lease:    lease,
 			Poll:     dispatchPoll,
+			Retry:    retryPolicy,
 		}
 		dispatchers.Go(func() { d.Run(ctx) })
 	}
@@ -199,6 +206,7 @@ func newExecutor(cfg config.Config, store run.Store, logger *slog.Logger) (dispa
 		Store:     store,
 		Logger:    logger.With("component", "job-watcher"),
 		Resync:    jobResync,
+		Retry:     retryPolicy,
 	}
 	return executor, watcher, spec.ActiveDeadline() + jobLeaseMargin, nil
 }

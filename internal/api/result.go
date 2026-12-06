@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/vitkarpov/agentic-ci/internal/run"
@@ -19,19 +20,23 @@ import (
 const maxResultBytes = 1 << 20
 
 // runResult takes a worker's report of a run it executed: the worker.Result
-// JSON it also prints. The run must be running; it moves to its final status
-// with the report's steps as its checks.
+// JSON it also prints. The run must be running that attempt, named in the
+// URL (?attempt=N) and in the token; it moves to its final status with the
+// report's steps as its checks.
 //
 //	204  recorded
-//	401  no token, or not this run's
+//	401  no token, or not this attempt of this run's
 //	400  not a worker.Result
 //	404  no such run
 //	409  the run isn't running: already finished, by an earlier report or by
-//	     the Job watcher, or cancelled. Retrying won't help.
+//	     the Job watcher, or cancelled; or it's on another attempt, the
+//	     worker's was given up on. Retrying won't help.
 func (s *Server) runResult(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || !runtoken.Valid(s.runTokenKey, id, token) {
+	// Not a number is as good as no token: nothing to check it against.
+	attempt, err := strconv.Atoi(r.URL.Query().Get("attempt"))
+	if !ok || err != nil || attempt < 0 || !runtoken.Valid(s.runTokenKey, id, attempt, token) {
 		s.writeError(w, http.StatusUnauthorized, "invalid run token")
 		return
 	}
@@ -46,7 +51,7 @@ func (s *Server) runResult(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	o, err := outcome(res, body)
+	o, err := outcome(res, body, attempt)
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -70,14 +75,14 @@ func (s *Server) runResult(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// outcome maps a worker's report to the run's outcome. body is the report
-// as sent, stored as is.
-func outcome(res worker.Result, body []byte) (run.Outcome, error) {
+// outcome maps a worker's report of an attempt to the run's outcome. body is
+// the report as sent, stored as is.
+func outcome(res worker.Result, body []byte, attempt int) (run.Outcome, error) {
 	status, err := runStatus(res.Status)
 	if err != nil {
 		return run.Outcome{}, err
 	}
-	o := run.Outcome{Status: status, Checks: []run.Check{}, Result: body}
+	o := run.Outcome{Status: status, Class: failureClass(res.Status), Attempt: attempt, Checks: []run.Check{}, Result: body}
 	for _, st := range res.Steps {
 		cs, err := checkStatus(st.Status)
 		if err != nil {
@@ -86,6 +91,22 @@ func outcome(res worker.Result, body []byte) (run.Outcome, error) {
 		o.Checks = append(o.Checks, run.Check{Name: st.Name, Status: cs})
 	}
 	return o, nil
+}
+
+// failureClass is why a run didn't succeed, going by the worker's status: the
+// checks failed or ran out of time, which is the code's doing, or couldn't
+// run to the end. A worker's own report is final: an "error" isn't retried,
+// whatever its class.
+func failureClass(s worker.Status) run.FailureClass {
+	switch s {
+	case worker.StatusFailed:
+		return run.ClassTestFailed
+	case worker.StatusTimedOut:
+		return run.ClassTimeout
+	case worker.StatusError:
+		return run.ClassInfraError
+	}
+	return ""
 }
 
 // runStatus is the run's status for the worker's overall status. Only

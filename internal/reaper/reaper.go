@@ -1,6 +1,7 @@
-// Package reaper times out runs that nobody is working on any more: a run is
+// Package reaper deals with runs that nobody is working on any more: a run is
 // leased to whoever started it, and when the lease expires without the run
-// finishing, its worker is presumed gone.
+// finishing, its worker is presumed gone. The run is queued for another
+// attempt, or timed out if it has used them all.
 //
 // The Job watcher and the worker's report end almost every run well before
 // that. The reaper is the backstop for what neither sees: a control plane
@@ -24,6 +25,9 @@ type Reaper struct {
 	// Interval is how long to wait between sweeps. A run is timed out up to
 	// Interval after its lease expires.
 	Interval time.Duration
+	// Retry says whether a run whose lease expired is queued again, see
+	// Store.Reap. The zero value never retries.
+	Retry run.RetryPolicy
 }
 
 // Run sweeps once right away, so a restarted control plane doesn't leave
@@ -41,13 +45,18 @@ func (r *Reaper) Run(ctx context.Context) {
 	}
 }
 
-// Sweep times out the runs whose lease has expired and logs each one. A
+// Sweep ends the attempts of the runs whose lease has expired and logs each. A
 // store error is logged, not returned: the next sweep tries again.
 func (r *Reaper) Sweep(ctx context.Context) {
-	reaped, err := r.Store.Reap(ctx)
+	reaped, err := r.Store.Reap(ctx, r.Retry)
 	// Some runs may be reaped even if err isn't nil, see Store.Reap.
 	for _, rn := range reaped {
-		r.Logger.Warn("run timed out", "run_id", rn.ID, "repo", rn.Repo, "commit", rn.Commit, "reason", rn.Reason)
+		msg := "run timed out"
+		if rn.Status == run.StatusQueued {
+			msg = "run queued again"
+		}
+		r.Logger.Warn(msg, "run_id", rn.ID, "repo", rn.Repo, "commit", rn.Commit,
+			"reason", rn.Reason, "attempt", rn.Attempt)
 	}
 	if err != nil && ctx.Err() == nil {
 		r.Logger.Error("reap runs", "error", err)

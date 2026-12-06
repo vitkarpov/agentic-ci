@@ -46,6 +46,44 @@ func TestHungWorkerTimesOut(t *testing.T) {
 	}
 }
 
+// The first worker hangs, its lease expires, the run goes back to the queue
+// and the second attempt finishes it: the retry is a whole other attempt, run
+// by the same dispatcher.
+func TestHungWorkerIsRetried(t *testing.T) {
+	s := run.NewMemoryStore()
+	r := create(t, s)
+
+	var attempts []int
+	exec := dispatch.ExecutorFunc(func(ctx context.Context, r run.Run) (run.Status, error) {
+		attempts = append(attempts, r.Attempt)
+		if r.Attempt == 0 {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return run.StatusSucceeded, nil
+	})
+	policy := run.RetryPolicy{MaxAttempts: 2}
+	d := &dispatch.Dispatcher{Store: s, Executor: exec, Logger: discard, Lease: 50 * time.Millisecond, Poll: 5 * time.Millisecond, Retry: policy}
+	rp := &reaper.Reaper{Store: s, Logger: discard, Interval: 5 * time.Millisecond, Retry: policy}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{}, 2)
+	go func() { d.Run(ctx); done <- struct{}{} }()
+	go func() { rp.Run(ctx); done <- struct{}{} }()
+
+	got := waitFor(t, s, r.ID, func(r run.Run) bool { return r.Status.Terminal() })
+	cancel()
+	<-done
+	<-done
+
+	if got.Status != run.StatusSucceeded || got.Attempt != 1 || got.Class != "" || got.Reason != "" {
+		t.Errorf("run = %s on attempt %d, class %q, reason %q, want succeeded on attempt 1, nothing left of the first", got.Status, got.Attempt, got.Class, got.Reason)
+	}
+	if len(attempts) != 2 || attempts[0] != 0 || attempts[1] != 1 {
+		t.Errorf("executed attempts %v, want [0 1]", attempts)
+	}
+}
+
 // A run whose lease is still good is left to its worker, however many times
 // the reaper looks.
 func TestSweepLeavesLiveRuns(t *testing.T) {

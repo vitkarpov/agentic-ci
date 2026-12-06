@@ -177,7 +177,7 @@ func TestStoreReapReports(t *testing.T) {
 	}
 	time.Sleep(20 * time.Millisecond)
 
-	reaped, err := s.Reap(ctx)
+	reaped, err := s.Reap(ctx, run.RetryPolicy{})
 	if err != nil || len(reaped) != 1 {
 		t.Fatalf("Reap() = %v, %v, want one run", reaped, err)
 	}
@@ -188,10 +188,63 @@ func TestStoreReapReports(t *testing.T) {
 	}
 
 	// Nothing left to reap: nothing posted.
-	if reaped, err := s.Reap(ctx); err != nil || len(reaped) != 0 {
+	if reaped, err := s.Reap(ctx, run.RetryPolicy{}); err != nil || len(reaped) != 0 {
 		t.Fatalf("second Reap() = %v, %v, want none", reaped, err)
 	}
 	if g := got(); len(g) != 1 {
 		t.Errorf("posts = %+v, want still one", g)
+	}
+}
+
+// A requeued run goes back to pending: "Timed out" or "Failed" on a PR whose
+// check is about to run again would be a lie, and so would "Running checks".
+func TestStoreFailAndReapReportRetries(t *testing.T) {
+	srv, got := fakeGitHub(t, http.StatusCreated)
+	ctx := context.Background()
+	mem := run.NewMemoryStore()
+	s := Store{Store: mem, Reporter: &Reporter{API: srv.URL, Token: "t"}}
+	policy := run.RetryPolicy{MaxAttempts: 2}
+
+	// Fail: queued again, then, with no attempts left, failed.
+	r := newRun("0196c9a0-0000-7000-8000-000000000004")
+	if _, err := mem.Create(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := mem.Claim(ctx, time.Minute); err != nil || !ok {
+		t.Fatalf("Claim() = %t, %v", ok, err)
+	}
+	f := run.Failure{Attempt: 0, Class: run.ClassInfraError, Reason: "evicted", Status: run.StatusFailed}
+	if _, err := s.Fail(ctx, r.ID, f, policy); err != nil {
+		t.Fatal(err)
+	}
+	g := got()
+	if len(g) != 1 || g[0].State != "pending" || !strings.Contains(g[0].Description, "attempt 2") {
+		t.Fatalf("posts after a retried Fail = %+v, want one pending, attempt 2", g)
+	}
+	if _, ok, err := mem.Claim(ctx, time.Minute); err != nil || !ok {
+		t.Fatalf("Claim() = %t, %v", ok, err)
+	}
+	f.Attempt = 1
+	if _, err := s.Fail(ctx, r.ID, f, policy); err != nil {
+		t.Fatal(err)
+	}
+	if g := got(); len(g) != 2 || g[1].State != "failure" {
+		t.Fatalf("posts after the last Fail = %+v, want a failure second", g)
+	}
+
+	// Reap: queued again, with a lease that's over.
+	r = newRun("0196c9a0-0000-7000-8000-000000000005")
+	if _, err := mem.Create(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := mem.Claim(ctx, time.Millisecond); err != nil || !ok {
+		t.Fatalf("Claim() = %t, %v", ok, err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if reaped, err := s.Reap(ctx, policy); err != nil || len(reaped) != 1 {
+		t.Fatalf("Reap() = %v, %v, want one run", reaped, err)
+	}
+	if g := got(); len(g) != 3 || g[2].State != "pending" {
+		t.Errorf("posts after Reap = %+v, want a pending third", g)
 	}
 }

@@ -13,7 +13,7 @@ Run — одна проверка одного коммита (`repo` + `commit_
 | `cancelled` | да | Run больше не нужен: отменён вручную или вытеснен новым коммитом. |
 | `timed_out` | да | Run не завершился за отведённое время, или worker пропал и попытки кончились. |
 
-Из терминального состояния выйти нельзя. Повтор (retry) — это **новый run**, а не переход `failed → queued`.
+Из терминального состояния выйти нельзя. Повторный запуск уже завершённого run — это **новый run**, а не переход `failed → queued`. Автоматический повтор после инфраструктурной ошибки — тот же run на следующей попытке (`running → queued`), пока он не завершился.
 
 ## Диаграмма
 
@@ -46,16 +46,18 @@ stateDiagram-v2
 | `queued → cancelled` | Control plane (API) | `POST /runs/{id}/cancel` или пришёл новый коммит в тот же PR. | 5 |
 | `queued → failed` | Control plane | Не удалось создать Job (ошибка валидации, квоты и т. п.). | 3 |
 | `running → succeeded` | Worker (`POST /runs/{id}/result`); job watcher, если отчёт не дошёл | Все проверки завершились успешно. | 3 |
-| `running → failed` | Worker (`POST /runs/{id}/result`); job watcher | Проверка упала или не смогла выполниться; Job упал или удалён без отчёта. | 3 |
+| `running → failed` | Worker (`POST /runs/{id}/result`); job watcher; dispatcher | Проверка упала (`test_failed`) или не смогла выполниться; Job упал или удалён без отчёта, а попытки кончились (`infra_error`). | 3, 5 (д2) |
 | `running → cancelled` | Control plane (API) | Отмена; control plane также удаляет Job. | 5 |
-| `running → timed_out` | Worker (свой `-timeout`); job watcher (`DeadlineExceeded`); reaper | Истёк deadline проверок или Job; lease истёк, а run никто не завершил (`reason = 'lease expired'`). | 3, 5 (д1) |
-| `running → queued` | Reaper (control plane) | Lease истёк (worker пропал), попытки ещё есть: `attempt + 1`. Пока не реализовано: reaper всегда ставит `timed_out` (неделя 5, день 2). | 5 (д2) |
+| `running → timed_out` | Worker (свой `-timeout`); job watcher (`DeadlineExceeded`); reaper | Истёк deadline проверок или Job (`timeout`, не повторяется); lease истёк, а попытки кончились (`infra_error`, `reason = 'lease expired'`). | 3, 5 (д1, д2) |
+| `running → queued` | Control plane: reaper, job watcher, dispatcher | Инфраструктурная ошибка (`infra_error`: lease истёк, Pod упал, Job удалён без вердикта, Job не создался), попытки ещё есть: `attempt + 1`, `not_before` = backoff с jitter. | 5 (д2) |
 
 ## Решения
 
 - **Кто владеет переходом.** Worker меняет статус только у run, на который держит lease, и только из `running`. Всё, что происходит без живого worker (отмена, тайм-аут, повтор после падения worker), делает control plane. Worker не может сам перевести себя в `timed_out`: если он завис или умер, сообщить об этом некому.
 - **Два источника финала (неделя 3, день 4).** Worker в Pod сообщает результат в API с токеном run; job watcher (informer на Jobs) завершает run, если Job закончился без отчёта. Оба — compare-and-swap из `running`: кто первый, тот и прав, второй получает конфликт и ничего не меняет.
-- **Терминальные состояния неизменяемы.** Повтор создаёт новый run. История не переписывается, а граф переходов почти ацикличен: единственный цикл `running → queued` ограничен числом попыток.
+- **Терминальные состояния неизменяемы.** Ручной перезапуск завершённого run создаёт новый run; автоматический повтор (попытки) происходит до того, как run стал терминальным. История не переписывается, а граф переходов почти ацикличен: единственный цикл `running → queued` ограничен числом попыток.
+- **Попытки и классы ошибок (неделя 5, день 2).** `runs.attempt` — номер попытки, с 0; каждый `running → queued` увеличивает его. Причина неудачи — `runs.failure_class`: `infra_error` (не код: Pod пропал, Job удалён, lease истёк, API кластера не отвечает), `test_failed` (проверки отработали и не прошли), `timeout` (не уложились во время). Повторяется только `infra_error`, не больше `MaxAttempts` попыток всего (3), с ожиданием `random(0, min(MaxDelay, Base·2^attempt))` — exponential backoff с full jitter. Решение «повторять или нет» принимает база в том же `UPDATE`, что и переход (`Store.Fail`, `Store.Reap`), поэтому два конкурента не могут увеличить `attempt` дважды.
+- **Попытка — единица ограждения.** Job (`run-<id>`, `run-<id>-<n>`), токен worker'а (HMAC от `id` и `attempt`) и URL отчёта (`?attempt=n`) принадлежат одной попытке. `Finish` и `Fail` — compare-and-swap по `status = 'running' AND attempt = $n`: отчёт worker'а прошлой попытки, возвращённого в очередь run, получает 409 и не может закрыть следующую.
 - **`running → queued` — не повтор упавшей проверки.** Это восстановление после потери worker (инфраструктурная ошибка). Если упала сама проверка, run уходит в `failed`.
 - **Гонки.** Отмена и завершение могут прийти одновременно. Переход применяется условным `UPDATE ... WHERE id = $1 AND status = $from`: выигрывает первый, второй видит 0 обновлённых строк (неделя 2, день 3).
 - **Временные метки.** `started_at` ставится при `queued → running`, `finished_at` — при входе в терминальное состояние. Инвариант: `finished_at IS NOT NULL` тогда и только тогда, когда статус терминальный.

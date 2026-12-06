@@ -58,6 +58,76 @@ func testDispatcher(t *testing.T, newStore func(t *testing.T) run.Store) {
 		}
 	})
 
+	t.Run("an executor error is retried, a verdict or a permanent error isn't", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+
+		type outcome struct {
+			status run.Status
+			err    error
+		}
+		// What the executor does on each attempt of a run, by commit.
+		script := map[string][]outcome{
+			"flaky":     {{"", errors.New("api down")}, {run.StatusSucceeded, nil}},
+			"down":      {{"", errors.New("api down")}, {"", errors.New("api down")}, {"", errors.New("api down")}},
+			"invalid":   {{"", dispatch.Permanent(errors.New("invalid job"))}, {run.StatusSucceeded, nil}},
+			"tests":     {{run.StatusFailed, nil}, {run.StatusSucceeded, nil}},
+			"bad-state": {{run.StatusCancelled, nil}, {run.StatusSucceeded, nil}},
+		}
+		want := map[string]struct {
+			status   run.Status
+			class    run.FailureClass
+			attempts int // executions
+		}{
+			"flaky":     {run.StatusSucceeded, "", 2},
+			"down":      {run.StatusFailed, run.ClassInfraError, 3},
+			"invalid":   {run.StatusFailed, run.ClassInfraError, 1},
+			"tests":     {run.StatusFailed, run.ClassTestFailed, 1},
+			"bad-state": {run.StatusFailed, run.ClassInfraError, 1},
+		}
+		ids := make(map[string]string)
+		for commit := range script {
+			r := newRun()
+			r.Commit = commit
+			ids[commit] = create(t, s, r).ID
+		}
+
+		var mu sync.Mutex
+		seen := make(map[string][]int)
+		exec := dispatch.ExecutorFunc(func(_ context.Context, r run.Run) (run.Status, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			n := len(seen[r.Commit])
+			seen[r.Commit] = append(seen[r.Commit], r.Attempt)
+			o := script[r.Commit][n]
+			return o.status, o.err
+		})
+		d := newDispatcher(s, exec)
+		d.Retry = run.RetryPolicy{MaxAttempts: 3}
+		start(t, d)
+
+		for commit, w := range want {
+			waitStatus(t, s, ids[commit], w.status)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for commit, w := range want {
+			got, err := s.GetByID(t.Context(), ids[commit])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Class != w.class || len(seen[commit]) != w.attempts {
+				t.Errorf("%s: class %q after %d executions, want %q after %d", commit, got.Class, len(seen[commit]), w.class, w.attempts)
+			}
+			// Each execution is of the next attempt: a Job of its own.
+			for i, a := range seen[commit] {
+				if a != i {
+					t.Errorf("%s: execution %d was of attempt %d", commit, i, a)
+				}
+			}
+		}
+	})
+
 	t.Run("several dispatchers execute each run once", func(t *testing.T) {
 		t.Parallel()
 		s := newStore(t)
