@@ -88,7 +88,17 @@ func serve() error {
 	}}
 	logger.Info("commit statuses", "enabled", cfg.GitHubToken != "")
 
-	srv := api.NewServer(store, logger, []byte(cfg.WebhookSecret), []byte(cfg.RunTokenKey))
+	executor, watcher, lease, err := newExecutor(cfg, store, logger)
+	if err != nil {
+		return err
+	}
+	// With Jobs, cancelling a run deletes them; the stub has nothing to stop.
+	var stopper api.JobStopper
+	if je, ok := executor.(*jobs.Executor); ok {
+		stopper = je
+	}
+
+	srv := api.NewServer(store, logger, []byte(cfg.WebhookSecret), []byte(cfg.RunTokenKey), stopper)
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Routes(),
@@ -105,10 +115,6 @@ func serve() error {
 		stop()
 		dispatchers.Wait()
 	}()
-	executor, watcher, lease, err := newExecutor(cfg, store, logger)
-	if err != nil {
-		return err
-	}
 	// With Jobs: finishes runs whose Job ended without the worker's report.
 	// Waited for like the dispatchers.
 	if watcher != nil {

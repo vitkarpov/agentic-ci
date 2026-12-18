@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -194,6 +195,166 @@ func TestWatcherIgnoresPastAttempt(t *testing.T) {
 	}
 	if got.Status != run.StatusRunning || got.Attempt != 1 {
 		t.Errorf("run = %s on attempt %d, want running on attempt 1: the old Job isn't its news", got.Status, got.Attempt)
+	}
+}
+
+// TestWatcherDeletesAbandonedJobs: a Job still running for a run nobody waits
+// for is deleted, whenever the watcher gets to see it. A cancel deletes the
+// Jobs itself; this is for when that failed, or came before the Job existed.
+func TestWatcherDeletesAbandonedJobs(t *testing.T) {
+	t.Run("the run was cancelled while the control plane was down", func(t *testing.T) {
+		c, s := fake.NewClientset(), run.NewMemoryStore()
+		r := runningRun(t, s)
+		job := createJob(t, c, r)
+		if _, err := s.Cancel(t.Context(), r.ID, run.ReasonCancelled); err != nil {
+			t.Fatal(err)
+		}
+
+		startWatcher(t, c, s)
+		waitJobGone(t, c, job.Name)
+		assertBackgroundDelete(t, c, job.Name)
+	})
+
+	t.Run("the run was cancelled before its Job was created", func(t *testing.T) {
+		// The dispatcher claimed the run, the cancel came, found no Job to
+		// delete, and then the dispatcher created it.
+		c, s := fake.NewClientset(), run.NewMemoryStore()
+		r := runningRun(t, s)
+		startWatcher(t, c, s)
+		if _, err := s.Cancel(t.Context(), r.ID, run.ReasonCancelled); err != nil {
+			t.Fatal(err)
+		}
+
+		job := createJob(t, c, r)
+		waitJobGone(t, c, job.Name)
+		assertStatus(t, s, r.ID, run.StatusCancelled)
+	})
+
+	t.Run("the run moved on to another attempt", func(t *testing.T) {
+		// The lease expired with the Job still alive; the run was queued
+		// again and claimed. The old Job would run beside the new one.
+		c, s := fake.NewClientset(), run.NewMemoryStore()
+		r := runningRun(t, s)
+		old := createJob(t, c, r)
+		if _, err := s.Fail(t.Context(), r.ID, run.Failure{Class: run.ClassInfraError, Status: run.StatusFailed}, retry3); err != nil {
+			t.Fatal(err)
+		}
+		l, ok, err := s.Claim(t.Context(), time.Minute)
+		if err != nil || !ok || l.Run.Attempt != 1 {
+			t.Fatalf("Claim() = %+v, %t, %v, want attempt 1", l.Run, ok, err)
+		}
+		cur := createJob(t, c, l.Run)
+
+		startWatcher(t, c, s)
+		waitJobGone(t, c, old.Name)
+		if _, err := c.BatchV1().Jobs(ns).Get(t.Context(), cur.Name, metav1.GetOptions{}); err != nil {
+			t.Errorf("the running attempt's job: %v, want it left alone", err)
+		}
+		assertStatus(t, s, r.ID, run.StatusRunning)
+	})
+
+	t.Run("not a finished Job, nor a Job whose run reported", func(t *testing.T) {
+		c, s := fake.NewClientset(), run.NewMemoryStore()
+		// Cancelled, but its Job had already finished: kept for its logs
+		// until the TTL.
+		cancelled := runningRun(t, s)
+		finishedJob := createJob(t, c, cancelled)
+		failWith(batchv1.JobReasonBackoffLimitExceeded)(t, c, finishedJob)
+		if _, err := s.Cancel(t.Context(), cancelled.ID, run.ReasonCancelled); err != nil {
+			t.Fatal(err)
+		}
+		// Reported, and the worker is still on its way out: not abandoned.
+		reported := runningRun(t, s)
+		exiting := createJob(t, c, reported)
+		if err := s.Finish(t.Context(), reported.ID, run.Outcome{Status: run.StatusSucceeded}); err != nil {
+			t.Fatal(err)
+		}
+		// A control the watcher does delete, so we know it got through.
+		control := runningRun(t, s)
+		controlJob := createJob(t, c, control)
+		if _, err := s.Cancel(t.Context(), control.ID, run.ReasonCancelled); err != nil {
+			t.Fatal(err)
+		}
+
+		startWatcher(t, c, s)
+		waitJobGone(t, c, controlJob.Name)
+		// The queue is in no order; give the other two their turn.
+		time.Sleep(50 * time.Millisecond)
+		for _, name := range []string{finishedJob.Name, exiting.Name} {
+			if _, err := c.BatchV1().Jobs(ns).Get(t.Context(), name, metav1.GetOptions{}); err != nil {
+				t.Errorf("job %s: %v, want it left alone", name, err)
+			}
+		}
+	})
+}
+
+// TestWatcherDeletedJobOfCancelledRun: deleting the Job of a cancelled run
+// comes back to the watcher as "job deleted", which for a running run is an
+// infrastructure failure and a retry. A cancelled run must stay cancelled.
+func TestWatcherDeletedJobOfCancelledRun(t *testing.T) {
+	c, s := fake.NewClientset(), run.NewMemoryStore()
+	r := runningRun(t, s)
+	job := createJob(t, c, r)
+	startWatcherWith(t, c, s, retry3)
+
+	if _, err := s.Cancel(t.Context(), r.ID, run.ReasonCancelled); err != nil {
+		t.Fatal(err)
+	}
+	if err := newExecutor(c).Stop(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	waitJobGone(t, c, job.Name)
+
+	// A control, so we know the delete event has been through the queue.
+	other := runningRun(t, s)
+	failWith(batchv1.JobReasonDeadlineExceeded)(t, c, createJob(t, c, other))
+	waitStatus(t, s, other.ID, run.StatusTimedOut)
+
+	got, err := s.GetByID(t.Context(), r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != run.StatusCancelled || got.Attempt != 0 {
+		t.Errorf("run = %s on attempt %d, want cancelled on attempt 0", got.Status, got.Attempt)
+	}
+}
+
+func waitJobGone(t *testing.T, c *fake.Clientset, name string) {
+	t.Helper()
+	for range 400 {
+		_, err := c.BatchV1().Jobs(ns).Get(t.Context(), name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("job %s is still there", name)
+}
+
+func assertBackgroundDelete(t *testing.T, c *fake.Clientset, name string) {
+	t.Helper()
+	for _, a := range c.Actions() {
+		if del, ok := a.(k8stesting.DeleteAction); ok && del.GetName() == name {
+			if p := del.GetDeleteOptions().PropagationPolicy; p == nil || *p != metav1.DeletePropagationBackground {
+				t.Errorf("delete %s: propagation policy = %v, want Background", name, p)
+			}
+			return
+		}
+	}
+	t.Errorf("no delete of job %s", name)
+}
+
+func assertStatus(t *testing.T, s run.Store, id string, want run.Status) {
+	t.Helper()
+	got, err := s.GetByID(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != want {
+		t.Errorf("run %s is %s, want %s", id, got.Status, want)
 	}
 }
 

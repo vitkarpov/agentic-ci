@@ -1301,6 +1301,332 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 			t.Errorf("attempt = %d, want at most 1", got.Attempt)
 		}
 	})
+
+	t.Run("the pull request is stored with the run", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := newRun(t)
+		r.PR = 42
+
+		created := mustCreateRun(t, s, r)
+		assertSameRun(t, "Create", created, r)
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%q) error = %v", r.ID, err)
+		}
+		assertSameRun(t, "GetByID", got, r)
+	})
+
+	t.Run("cancel a queued run", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustCreate(t, s)
+
+		got, err := s.Cancel(t.Context(), r.ID, run.ReasonCancelled)
+		if err != nil {
+			t.Fatalf("Cancel() error = %v", err)
+		}
+		want := r
+		want.Status, want.Reason = run.StatusCancelled, run.ReasonCancelled
+		assertSameRun(t, "Cancel", got, want)
+		stored, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID() error = %v", err)
+		}
+		assertSameRun(t, "GetByID", stored, want)
+
+		// It's out of the queue.
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || ok {
+			t.Fatalf("Claim() = %+v, %t, %v, want no run", l.Run, ok, err)
+		}
+	})
+
+	t.Run("cancel a running run", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaimFor(t, s, shortLease)
+
+		got, err := s.Cancel(t.Context(), r.ID, run.ReasonCancelled)
+		if err != nil {
+			t.Fatalf("Cancel() error = %v", err)
+		}
+		if got.Status != run.StatusCancelled || got.Reason != run.ReasonCancelled || got.Attempt != 0 {
+			t.Fatalf("Cancel() = %+v, want cancelled on attempt 0", got)
+		}
+
+		// Its lease went with it: the reaper has nothing to requeue.
+		expire()
+		if reaped, err := s.Reap(t.Context(), retry3); err != nil || len(reaped) != 0 {
+			t.Fatalf("Reap() = %v, %v, want none", ids(reaped), err)
+		}
+		// And its worker's report comes too late.
+		if err := s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded}); !errors.Is(err, run.ErrStatusConflict) {
+			t.Fatalf("Finish() after Cancel error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		if _, err := s.Fail(t.Context(), r.ID, infra(0), retry3); !errors.Is(err, run.ErrStatusConflict) {
+			t.Fatalf("Fail() after Cancel error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		assertStatus(t, s, r.ID, run.StatusCancelled)
+	})
+
+	t.Run("cancel a run waiting for its next attempt", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaim(t, s)
+		// Queued again, with a backoff to wait out.
+		slow := run.RetryPolicy{MaxAttempts: 3, BaseDelay: time.Hour, MaxDelay: time.Hour}
+		if _, err := s.Fail(t.Context(), r.ID, infra(0), slow); err != nil {
+			t.Fatalf("Fail() error = %v", err)
+		}
+
+		got, err := s.Cancel(t.Context(), r.ID, run.ReasonCancelled)
+		if err != nil {
+			t.Fatalf("Cancel() error = %v", err)
+		}
+		// The attempt tells whose Jobs to delete; the failure of the attempt
+		// before isn't how the run ended.
+		if got.Status != run.StatusCancelled || got.Attempt != 1 || got.Class != "" || got.Reason != run.ReasonCancelled {
+			t.Fatalf("Cancel() = %+v, want cancelled on attempt 1, no class", got)
+		}
+	})
+
+	t.Run("cancel only a run that hasn't ended", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+
+		if _, err := s.Cancel(t.Context(), uuid.NewString(), run.ReasonCancelled); !errors.Is(err, run.ErrNotFound) {
+			t.Fatalf("Cancel(missing) error = %v, want %v", err, run.ErrNotFound)
+		}
+		if _, err := s.Cancel(t.Context(), "not-a-uuid", run.ReasonCancelled); !errors.Is(err, run.ErrNotFound) {
+			t.Fatalf("Cancel(malformed) error = %v, want %v", err, run.ErrNotFound)
+		}
+
+		r := mustClaim(t, s)
+		result := json.RawMessage(`{"status":"passed"}`)
+		if err := s.Finish(t.Context(), r.ID, run.Outcome{Status: run.StatusSucceeded, Result: result}); err != nil {
+			t.Fatalf("Finish() error = %v", err)
+		}
+		if _, err := s.Cancel(t.Context(), r.ID, run.ReasonCancelled); !errors.Is(err, run.ErrStatusConflict) {
+			t.Fatalf("Cancel(finished) error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID() error = %v", err)
+		}
+		if got.Status != run.StatusSucceeded || got.Reason != "" || !sameJSON(got.Result, result) {
+			t.Fatalf("after a refused Cancel: run = %+v, want succeeded, untouched", got)
+		}
+
+		// Cancelled twice: the first wins, the second changes nothing.
+		c := mustCreate(t, s)
+		if _, err := s.Cancel(t.Context(), c.ID, "first"); err != nil {
+			t.Fatalf("Cancel() error = %v", err)
+		}
+		if _, err := s.Cancel(t.Context(), c.ID, "second"); !errors.Is(err, run.ErrStatusConflict) {
+			t.Fatalf("second Cancel() error = %v, want %v", err, run.ErrStatusConflict)
+		}
+		if got, _ := s.GetByID(t.Context(), c.ID); got.Reason != "first" {
+			t.Fatalf("after two Cancels: reason = %q, want %q", got.Reason, "first")
+		}
+	})
+
+	// The race of the day: a cancel arrives as the run ends. Whoever is
+	// first decides how the run ended, and all of it: a run that's cancelled
+	// has no report, a run that reported isn't cancelled.
+	t.Run("concurrent cancel and finish: one wins", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		result := json.RawMessage(`{"status":"failed"}`)
+		reported := []run.Check{{Name: "test", Status: run.StatusFailed}}
+
+		for round := range 20 {
+			r := mustClaim(t, s)
+			const n = 6
+			var cancels, finishes atomic.Int32
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range n {
+				wg.Go(func() {
+					<-start
+					var err error
+					won := &cancels
+					if i%2 == 0 {
+						_, err = s.Cancel(t.Context(), r.ID, run.ReasonCancelled)
+					} else {
+						won = &finishes
+						err = s.Finish(t.Context(), r.ID, run.Outcome{
+							Status: run.StatusFailed, Class: run.ClassTestFailed, Checks: reported, Result: result,
+						})
+					}
+					switch {
+					case err == nil:
+						won.Add(1)
+					case !errors.Is(err, run.ErrStatusConflict):
+						t.Errorf("round %d, call %d error = %v, want nil or %v", round, i, err, run.ErrStatusConflict)
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+
+			if c, f := cancels.Load(), finishes.Load(); c+f != 1 {
+				t.Fatalf("round %d: %d cancels and %d finishes ended the run, want exactly 1 call", round, c, f)
+			}
+			got, err := s.GetByID(t.Context(), r.ID)
+			if err != nil {
+				t.Fatalf("GetByID() error = %v", err)
+			}
+			if cancels.Load() == 1 {
+				if got.Status != run.StatusCancelled || got.Reason != run.ReasonCancelled || got.Class != "" ||
+					got.Result != nil || !slices.Equal(got.Checks, r.Checks) {
+					t.Fatalf("round %d: cancel won, run = %+v, want cancelled with nothing of the report", round, got)
+				}
+			} else {
+				if got.Status != run.StatusFailed || got.Reason != "" || got.Class != run.ClassTestFailed ||
+					!sameJSON(got.Result, result) || !slices.Equal(got.Checks, reported) {
+					t.Fatalf("round %d: finish won, run = %+v, want failed with the whole report", round, got)
+				}
+			}
+		}
+	})
+
+	t.Run("concurrent cancels, fails and reaps: the run ends cancelled, requeued at most once", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		r := mustClaimFor(t, s, shortLease)
+		expire()
+
+		const n = 12
+		var cancels atomic.Int32
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				var err error
+				switch i % 3 {
+				case 0:
+					if _, err = s.Cancel(t.Context(), r.ID, run.ReasonCancelled); err == nil {
+						cancels.Add(1)
+					}
+				case 1:
+					_, err = s.Fail(t.Context(), r.ID, infra(0), retry3)
+				default:
+					_, err = s.Reap(t.Context(), retry3)
+				}
+				if err != nil && !errors.Is(err, run.ErrStatusConflict) {
+					t.Errorf("call %d error = %v, want nil or %v", i, err, run.ErrStatusConflict)
+				}
+			})
+		}
+		wg.Wait()
+
+		// A requeue doesn't end the run, so a cancel always gets through,
+		// before it or after, and only one does.
+		if got := cancels.Load(); got != 1 {
+			t.Fatalf("%d cancels ended the run, want exactly 1", got)
+		}
+		got, err := s.GetByID(t.Context(), r.ID)
+		if err != nil {
+			t.Fatalf("GetByID() error = %v", err)
+		}
+		if got.Status != run.StatusCancelled || got.Attempt > 1 {
+			t.Fatalf("run = %s on attempt %d, want cancelled on attempt 0 or 1", got.Status, got.Attempt)
+		}
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || ok {
+			t.Fatalf("Claim() = %+v, %t, %v, want no run", l.Run, ok, err)
+		}
+	})
+
+	t.Run("supersede cancels the older runs of the pull request", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		at := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+		// add stores a run of a pull request created i seconds in.
+		add := func(repo string, pr, i int) run.Run {
+			r := newRun(t)
+			r.Repo, r.PR, r.CreatedAt = repo, pr, at.Add(time.Duration(i)*time.Second)
+			return mustCreateRun(t, s, r)
+		}
+
+		running := add("acme/app", 7, 0)
+		if l, ok, err := s.Claim(t.Context(), time.Minute); err != nil || !ok || l.Run.ID != running.ID {
+			t.Fatalf("Claim() = %+v, %t, %v, want run %s", l.Run, ok, err, running.ID)
+		}
+		queued := add("acme/app", 7, 1)
+		ended := add("acme/app", 7, 2)
+		if err := s.Transition(t.Context(), ended.ID, run.StatusQueued, run.StatusFailed); err != nil {
+			t.Fatalf("Transition() error = %v", err)
+		}
+		otherPR := add("acme/app", 8, 3)
+		otherRepo := add("acme/lib", 7, 4)
+		noPR := add("acme/app", 0, 5)
+		by := add("acme/app", 7, 6)
+		newer := add("acme/app", 7, 7)
+
+		got, err := s.Supersede(t.Context(), by)
+		if err != nil {
+			t.Fatalf("Supersede() error = %v", err)
+		}
+		if want := []string{running.ID, queued.ID}; !slices.Equal(ids(got), want) {
+			t.Fatalf("Supersede() = %v, want %v, oldest first", ids(got), want)
+		}
+		for _, r := range got {
+			if r.Status != run.StatusCancelled || r.Reason != run.SupersededBy(by.ID) || r.Checks == nil {
+				t.Errorf("superseded run = %+v, want cancelled, reason %q, with its checks", r, run.SupersededBy(by.ID))
+			}
+		}
+		assertStatus(t, s, running.ID, run.StatusCancelled)
+		assertStatus(t, s, queued.ID, run.StatusCancelled)
+		assertStatus(t, s, ended.ID, run.StatusFailed)
+		for _, r := range []run.Run{otherPR, otherRepo, noPR, by, newer} {
+			assertStatus(t, s, r.ID, run.StatusQueued)
+		}
+
+		// Again, e.g. for a redelivery: nothing left to cancel.
+		if again, err := s.Supersede(t.Context(), by); err != nil || len(again) != 0 {
+			t.Fatalf("second Supersede() = %v, %v, want none", ids(again), err)
+		}
+		// A run of no pull request supersedes nothing, not even its like.
+		later := add("acme/app", 0, 8)
+		if none, err := s.Supersede(t.Context(), later); err != nil || len(none) != 0 {
+			t.Fatalf("Supersede(no PR) = %v, %v, want none", ids(none), err)
+		}
+		assertStatus(t, s, noPR.ID, run.StatusQueued)
+	})
+
+	t.Run("a run doesn't supersede itself", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		// by as the caller made it, with nanoseconds: the stored copy is cut
+		// to microseconds and so a little older.
+		by := newRun(t)
+		by.PR = 7
+		by.CreatedAt = by.CreatedAt.Add(789 * time.Nanosecond)
+		mustCreateRun(t, s, by)
+
+		if got, err := s.Supersede(t.Context(), by); err != nil || len(got) != 0 {
+			t.Fatalf("Supersede() = %v, %v, want none", ids(got), err)
+		}
+		assertStatus(t, s, by.ID, run.StatusQueued)
+	})
+
+	t.Run("runs created in the same instant supersede by id", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		first, second := newRun(t), newRun(t)
+		if first.ID > second.ID {
+			first, second = second, first
+		}
+		first.PR, second.PR = 7, 7
+		mustCreateRun(t, s, first)
+		mustCreateRun(t, s, second)
+
+		if got, err := s.Supersede(t.Context(), first); err != nil || len(got) != 0 {
+			t.Fatalf("Supersede(first) = %v, %v, want none", ids(got), err)
+		}
+		if got, err := s.Supersede(t.Context(), second); err != nil || !slices.Equal(ids(got), []string{first.ID}) {
+			t.Fatalf("Supersede(second) = %v, %v, want %s", ids(got), err, first.ID)
+		}
+	})
 }
 
 // noRetry is the zero policy: no run is tried twice.

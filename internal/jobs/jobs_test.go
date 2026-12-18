@@ -258,3 +258,63 @@ func newExecutor(c *fake.Clientset) *jobs.Executor {
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 }
+
+// TestStop: cancelling deletes the Job of every attempt the run has had, and
+// asks for background propagation, without which the Pods would be orphaned
+// and run on.
+func TestStop(t *testing.T) {
+	c := fake.NewClientset()
+	e := newExecutor(c)
+	r := testRun()
+	other := testRun()
+	other.ID = "0196f6a2-6f5b-7c3e-9a51-6c1f0f6f2b12"
+	// Attempts 0 and 2 have Jobs; attempt 1 never got one (its create failed).
+	for _, x := range []run.Run{r, {ID: r.ID, Repo: r.Repo, Commit: r.Commit, Attempt: 2}, other} {
+		if _, err := e.Execute(t.Context(), x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.ClearActions()
+
+	r.Attempt = 2
+	if err := e.Stop(t.Context(), r); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+
+	list, err := c.BatchV1().Jobs(ns).List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 || list.Items[0].Name != jobs.JobName(other.ID, 0) {
+		t.Errorf("%d jobs left, want only the other run's", len(list.Items))
+	}
+	deletes := 0
+	for _, a := range c.Actions() {
+		del, ok := a.(k8stesting.DeleteAction)
+		if !ok {
+			continue
+		}
+		deletes++
+		if p := del.GetDeleteOptions().PropagationPolicy; p == nil || *p != metav1.DeletePropagationBackground {
+			t.Errorf("delete %s: propagation policy = %v, want Background", del.GetName(), p)
+		}
+	}
+	if deletes != 3 {
+		t.Errorf("%d deletes, want 3: one per attempt", deletes)
+	}
+
+	// Again: nothing left to delete is not an error.
+	if err := e.Stop(t.Context(), r); err != nil {
+		t.Errorf("second Stop() error = %v", err)
+	}
+}
+
+func TestStopReportsClusterErrors(t *testing.T) {
+	c := fake.NewClientset()
+	c.PrependReactor("delete", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("down")
+	})
+	if err := newExecutor(c).Stop(t.Context(), testRun()); err == nil {
+		t.Error("Stop() error = nil, want the cluster's")
+	}
+}

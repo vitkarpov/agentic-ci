@@ -149,6 +149,9 @@ func describe(r run.Run) (state, desc string) {
 	case run.StatusTimedOut:
 		return stateError, "Timed out"
 	case run.StatusCancelled:
+		if strings.HasPrefix(r.Reason, "superseded") {
+			return stateError, "Cancelled: superseded by a newer commit"
+		}
 		return stateError, "Cancelled"
 	}
 	return stateError, "Unknown status " + string(r.Status)
@@ -174,7 +177,9 @@ func failedDescription(r run.Run) string {
 
 // Store reports every status change of the runs in the store it wraps.
 // Wrapping the store, not hooking the handlers, because runs finish in three
-// places: the worker's report, the Job watcher and the dispatcher.
+// places: the worker's report, the Job watcher and the dispatcher. Every
+// method of run.Store that moves a run is overridden here: one that isn't
+// falls through to the embedded store and reports nothing.
 type Store struct {
 	run.Store
 	Reporter *Reporter
@@ -238,6 +243,27 @@ func (s Store) Reap(ctx context.Context, p run.RetryPolicy) ([]run.Run, error) {
 		s.Reporter.Report(ctx, r)
 	}
 	return reaped, err
+}
+
+// Cancel posts "cancelled" for the run. It comes back whole, so there's no
+// read to report it.
+func (s Store) Cancel(ctx context.Context, id, reason string) (run.Run, error) {
+	r, err := s.Store.Cancel(ctx, id, reason)
+	if err == nil {
+		s.Reporter.Report(ctx, r)
+	}
+	return r, err
+}
+
+// Supersede posts "cancelled" for every run it cancelled: each is of an older
+// commit of the pull request, whose status would otherwise stay "pending" for
+// good. Reported even if Supersede failed halfway, like Reap.
+func (s Store) Supersede(ctx context.Context, by run.Run) ([]run.Run, error) {
+	cancelled, err := s.Store.Supersede(ctx, by)
+	for _, r := range cancelled {
+		s.Reporter.Report(ctx, r)
+	}
+	return cancelled, err
 }
 
 func (s Store) report(ctx context.Context, id string) {
