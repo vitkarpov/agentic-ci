@@ -33,6 +33,12 @@ import (
 // is retried. A Job that died, was deleted or left no verdict is an
 // infrastructure failure, and the run goes back to the queue, see Store.Fail.
 //
+// It also cleans up: a Job that still runs for a run that was cancelled, or
+// for an attempt the run has left, is deleted. Whoever cancels a run deletes
+// its Jobs too, see Executor.Stop, but that can fail, or come before the Job
+// exists (a cancel between the claim and the Job's creation). The watcher
+// sees every Job sooner or later, so it's what makes sure none is left.
+//
 // It's an informer on the checks' Jobs: a watch on the API server that
 // keeps a local copy of them and calls back on every change. The callbacks
 // only queue the Job's name; one goroutine takes names off the queue and
@@ -92,10 +98,17 @@ func (w *Watcher) Run(ctx context.Context) error {
 		// Add also fires for every existing Job on start: Jobs that
 		// finished while the control plane was down get reconciled.
 		AddFunc: enqueue,
-		UpdateFunc: func(_, obj any) {
+		UpdateFunc: func(old, obj any) {
 			// A running Job changes a few times (active, ready): only
-			// its end matters.
-			if job, ok := obj.(*batchv1.Job); ok && finished(job) != "" {
+			// its end matters. And a resync, which hands over the same
+			// object twice: the periodic look at Jobs that should have
+			// been deleted and weren't.
+			job, ok := obj.(*batchv1.Job)
+			if !ok {
+				return
+			}
+			was, _ := old.(*batchv1.Job)
+			if finished(job) != "" || (was != nil && was.ResourceVersion == job.ResourceVersion) {
 				enqueue(obj)
 			}
 		},
@@ -160,13 +173,16 @@ func (w *Watcher) reconcile(ctx context.Context, lister batchlisters.JobLister, 
 	if err != nil {
 		return err
 	}
+	log := w.Logger.With("run_id", id, "job", name, "attempt", attempt)
 	// A Job of an attempt the run has left, e.g. kept until its TTL, says
 	// nothing about the attempt that's running now.
 	if r.Status != run.StatusRunning || r.Attempt != attempt {
+		if r.Status == run.StatusCancelled || r.Attempt != attempt {
+			return w.stopAbandoned(ctx, log, lister, name)
+		}
 		return nil
 	}
 
-	log := w.Logger.With("run_id", id, "job", name, "attempt", attempt)
 	v, err := w.verdict(ctx, lister, name)
 	if err != nil || v.empty() {
 		return err
@@ -195,6 +211,31 @@ func (w *Watcher) reconcile(ctx context.Context, lister batchlisters.JobLister, 
 	}
 	log.Info("run finished by its job", "why", v.why)
 	return nil
+}
+
+// stopAbandoned deletes the Job called name if it hasn't finished: its run was
+// cancelled or has moved on to another attempt, so nobody will take its
+// result, and it would only hold a Pod until its deadline. A finished Job is
+// left to its TTL, with its logs.
+//
+// This can't hit a Job that's still wanted: a Job exists only once its
+// attempt was claimed, and a run never comes back to an attempt it has left.
+func (w *Watcher) stopAbandoned(ctx context.Context, log *slog.Logger, lister batchlisters.JobLister, name string) error {
+	job, err := lister.Jobs(w.Namespace).Get(name)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if finished(job) != "" || job.DeletionTimestamp != nil {
+		return nil
+	}
+	deleted, err := deleteJob(ctx, w.Client, w.Namespace, name)
+	if deleted {
+		log.Info("abandoned job deleted")
+	}
+	return err
 }
 
 // verdict is what a Job's end means for its run: exactly one of finish, the

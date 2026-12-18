@@ -252,13 +252,66 @@ func (s *MemoryStore) Reap(_ context.Context, p RetryPolicy) ([]Run, error) {
 	}
 	// Oldest first, whatever the map's order: a stable result for callers
 	// and tests.
-	slices.SortFunc(reaped, func(a, b Run) int {
-		if queuedBefore(a, b) {
-			return -1
-		}
-		return 1
-	})
+	sortQueueOrder(reaped)
 	return reaped, nil
+}
+
+// Cancel ends a run that hasn't ended, see Store.Cancel. Under one lock, like
+// Transition.
+func (s *MemoryStore) Cancel(_ context.Context, id, reason string) (Run, error) {
+	uid, err := uuid.Parse(id)
+	if err != nil {
+		return Run{}, ErrNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	r, ok := s.runs[uid.String()]
+	if !ok {
+		return Run{}, ErrNotFound
+	}
+	if r.Status.Terminal() {
+		return Run{}, fmt.Errorf("%w: run %s is already %s", ErrStatusConflict, r.ID, r.Status)
+	}
+	return s.cancelLocked(r, reason), nil
+}
+
+// Supersede cancels the older runs of by's pull request that haven't ended,
+// see Store.Supersede.
+func (s *MemoryStore) Supersede(_ context.Context, by Run) ([]Run, error) {
+	if by.PR == 0 {
+		return nil, nil
+	}
+	uid, err := uuid.Parse(by.ID)
+	if err != nil {
+		return nil, fmt.Errorf("%w %q: %w", ErrInvalidID, by.ID, err)
+	}
+	by.ID = uid.String()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var cancelled []Run
+	for _, r := range s.runs {
+		if r.Repo != by.Repo || r.PR != by.PR || r.Status.Terminal() || !queuedBefore(r, by) {
+			continue
+		}
+		cancelled = append(cancelled, s.cancelLocked(r, SupersededBy(by.ID)))
+	}
+	sortQueueOrder(cancelled)
+	return cancelled, nil
+}
+
+// cancelLocked cancels r, which hasn't ended, and returns the stored run.
+// s.mu must be held for writing.
+func (s *MemoryStore) cancelLocked(r Run, reason string) Run {
+	r.Status = StatusCancelled
+	r.Class, r.Reason = "", reason
+	s.runs[r.ID] = r
+	delete(s.leases, r.ID)
+	delete(s.notBefore, r.ID)
+	return cloned(r)
 }
 
 // Fail ends a failed attempt of a run or queues the next, see Store.Fail.
@@ -304,6 +357,19 @@ func (s *MemoryStore) failLocked(r Run, f Failure, p RetryPolicy) Run {
 	}
 	s.runs[r.ID] = r
 	return cloned(r)
+}
+
+// sortQueueOrder sorts runs oldest first, the order of the queue.
+func sortQueueOrder(runs []Run) {
+	slices.SortFunc(runs, func(a, b Run) int {
+		switch {
+		case queuedBefore(a, b):
+			return -1
+		case queuedBefore(b, a):
+			return 1
+		}
+		return 0
+	})
 }
 
 // queuedBefore reports whether a comes before b in the queue: older first,

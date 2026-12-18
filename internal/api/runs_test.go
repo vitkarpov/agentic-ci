@@ -186,5 +186,5 @@ var (
 
 func newTestServer(t *testing.T, store run.Store) http.Handler {
 	t.Helper()
-	return api.NewServer(store, slog.New(slog.DiscardHandler), testSecret, testRunTokenKey).Routes()
+	return api.NewServer(store, slog.New(slog.DiscardHandler), testSecret, testRunTokenKey, nil).Routes()
 }

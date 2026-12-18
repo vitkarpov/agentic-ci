@@ -85,6 +85,10 @@ type Run struct {
 	// didn't report it, e.g. "lease expired". Like Class it stays on a
 	// requeued run, and is "" once the run ends with the worker's report.
 	Reason string `json:"reason,omitempty"`
+	// PR is the number of the pull request the run checks the head of, 0 if
+	// it wasn't created for one (POST /runs). Together with Repo it says which
+	// runs a new push makes pointless, see Store.Supersede.
+	PR int `json:"pr,omitempty"`
 }
 
 // FailureClass says whose fault a failed attempt was, which decides whether
@@ -363,6 +367,38 @@ type Store interface {
 	// one moves the run, and the others skip it. It returns the runs it
 	// moved, none if there's nothing to reap.
 	Reap(ctx context.Context, p RetryPolicy) ([]Run, error)
+
+	// Cancel moves the run with the given ID to StatusCancelled, whether it's
+	// queued, waiting out a backoff or running, with reason as its Reason and
+	// no failure Class: nothing failed. It returns the run as GetByID would
+	// after; its Attempt says which Jobs it may have left behind.
+	//
+	// It's a compare-and-swap like the rest: of a concurrent Cancel and
+	// Finish, Fail, Transition, Reap or Cancel, exactly one ends the run. A
+	// Fail or Reap that requeued the run doesn't end it, so a Cancel after
+	// it still succeeds. It returns ErrNotFound if there is no such run and
+	// ErrStatusConflict if it has already ended, cancelled included.
+	Cancel(ctx context.Context, id, reason string) (Run, error)
+
+	// Supersede cancels the runs that by makes pointless: every run of the
+	// same Repo and PR that hasn't ended and comes before by in the queue's
+	// order (CreatedAt, then ID), with Reason SupersededBy(by.ID). It returns
+	// them as GetByID would after, oldest first; none if by.PR is 0, a run
+	// of no pull request.
+	//
+	// Each run is cancelled as by Cancel. Only older runs are, so calling
+	// it again for the same by, or for an older one late, cancels nothing
+	// that's newer.
+	Supersede(ctx context.Context, by Run) ([]Run, error)
+}
+
+// ReasonCancelled is the Reason of a run cancelled through the API.
+const ReasonCancelled = "cancelled by request"
+
+// SupersededBy is the Reason of a run cancelled because the run with the
+// given ID checks a newer commit of the same pull request.
+func SupersededBy(id string) string {
+	return "superseded by run " + id
 }
 
 // ReasonLeaseExpired is the Reason of a run Store.Reap timed out: its worker

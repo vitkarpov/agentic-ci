@@ -14,7 +14,10 @@ import (
 )
 
 type pullRequestEvent struct {
-	Action      string `json:"action"`
+	Action string `json:"action"`
+	// The PR's number within the repository. With the clone URL it's what a
+	// later push to the same PR finds this run by.
+	Number      int `json:"number"`
 	PullRequest struct {
 		Head struct {
 			SHA string `json:"sha"`
@@ -97,12 +100,18 @@ func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 
 	d := run.Delivery{ID: delivery, Event: event, Action: req.Action}
 	queued := newQueuedRun(req.Repository.CloneURL, req.PullRequest.Head.SHA)
+	// Never negative in the store; a payload without a number is a run of no
+	// PR, which supersedes nothing.
+	queued.PR = max(req.Number, 0)
 	rn, created, err := s.store.CreateFromDelivery(r.Context(), d, queued)
 	if err != nil {
 		logger.Error("create run", "err", err, "run_id", queued.ID)
 		s.writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	// Also for a redelivery: if the first try created the run and died before
+	// this, here is where it's caught up. It only ever cancels older runs.
+	s.supersede(r.Context(), logger, rn)
 	if !created {
 		// Same body as the first time: the redelivery is answered as if
 		// it were the original request, only the status says it's not new.
@@ -110,7 +119,7 @@ func (s *Server) githubHook(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusOK, rn)
 		return
 	}
-	logger.Info("run queued from webhook", "repo", rn.Repo, "sha", rn.Commit, "run_id", rn.ID)
+	logger.Info("run queued from webhook", "repo", rn.Repo, "sha", rn.Commit, "run_id", rn.ID, "pr", rn.PR)
 
 	s.writeJSON(w, http.StatusCreated, rn)
 }

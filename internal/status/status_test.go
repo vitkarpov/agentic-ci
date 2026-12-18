@@ -248,3 +248,49 @@ func TestStoreFailAndReapReportRetries(t *testing.T) {
 		t.Errorf("posts after Reap = %+v, want a pending third", g)
 	}
 }
+
+// A cancelled run's commit must not stay "pending" for good: both ways of
+// cancelling report, though neither goes through Transition.
+func TestStoreCancelAndSupersedeReport(t *testing.T) {
+	srv, got := fakeGitHub(t, http.StatusCreated)
+	ctx := context.Background()
+	mem := run.NewMemoryStore()
+	s := Store{Store: mem, Reporter: &Reporter{API: srv.URL, Token: "t"}}
+
+	r := newRun("0196c9a0-0000-7000-8000-000000000006")
+	if _, err := mem.Create(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Cancel(ctx, r.ID, run.ReasonCancelled); err != nil {
+		t.Fatal(err)
+	}
+	g := got()
+	if len(g) != 1 || g[0].State != "error" || g[0].Description != "Cancelled" {
+		t.Fatalf("posts after Cancel = %+v, want one error \"Cancelled\"", g)
+	}
+	// Refused: nothing changed, nothing posted.
+	if _, err := s.Cancel(ctx, r.ID, run.ReasonCancelled); err == nil {
+		t.Fatal("second Cancel() error = nil")
+	}
+	if g := got(); len(g) != 1 {
+		t.Fatalf("posts after a refused Cancel = %+v, want still one", g)
+	}
+
+	old := newRun("0196c9a0-0000-7000-8000-000000000007")
+	old.PR, old.Commit = 7, "1111111111111111111111111111111111111111"
+	by := newRun("0196c9a0-0000-7000-8000-000000000008")
+	by.PR, by.CreatedAt = 7, old.CreatedAt.Add(time.Second)
+	for _, x := range []run.Run{old, by} {
+		if _, err := mem.Create(ctx, x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cancelled, err := s.Supersede(ctx, by); err != nil || len(cancelled) != 1 {
+		t.Fatalf("Supersede() = %v, %v, want one run", cancelled, err)
+	}
+	g = got()
+	if len(g) != 2 || g[1].State != "error" || !strings.Contains(g[1].Description, "superseded") ||
+		!strings.HasSuffix(g[1].Path, "/"+old.Commit) {
+		t.Errorf("posts after Supersede = %+v, want an error for the old commit, superseded", g)
+	}
+}

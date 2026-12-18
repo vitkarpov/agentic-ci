@@ -53,11 +53,11 @@ func (s *PostgresStore) GetByID(ctx context.Context, id string) (Run, error) {
 
 // runColumns are the columns of a run that scan reads, in its order. Checks
 // and the report are read apart: they're other tables or other queries.
-const runColumns = "id, repo, commit_sha, status, created_at, attempt, COALESCE(failure_class, ''), COALESCE(reason, '')"
+const runColumns = "id, repo, commit_sha, status, created_at, attempt, COALESCE(failure_class, ''), COALESCE(reason, ''), COALESCE(pr_number, 0)"
 
 // scan returns the destinations of runColumns.
 func (r *Run) scan() []any {
-	return []any{&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &r.Attempt, &r.Class, &r.Reason}
+	return []any{&r.ID, &r.Repo, &r.Commit, &r.Status, &r.CreatedAt, &r.Attempt, &r.Class, &r.Reason, &r.PR}
 }
 
 // checks returns the checks of a run in the order they were created.
@@ -478,16 +478,111 @@ func (s *PostgresStore) Fail(ctx context.Context, id string, f Failure, p RetryP
 	return r, nil
 }
 
+// cancelSet is what cancelling does to a run, shared by Cancel and Supersede;
+// $1 is the reason. started_at stays: a run cancelled while queued never
+// started, one cancelled while running did. The class of an earlier attempt's
+// failure goes: the run didn't fail.
+const cancelSet = `
+    SET status           = 'cancelled',
+        updated_at       = now(),
+        finished_at      = now(),
+        lease_expires_at = NULL,
+        not_before       = NULL,
+        failure_class    = NULL,
+        reason           = $1`
+
+// Cancel ends a run that hasn't ended, see Store.Cancel.
+//
+// One UPDATE whose WHERE is the compare-and-swap, as in Finish and Fail, only
+// over two statuses: a run that goes from queued to running, or back, while
+// the cancel is on its way is cancelled all the same, and one that ends first
+// isn't. Two Transitions, queued -> cancelled and running -> cancelled, could
+// both miss a run that moved between them.
+func (s *PostgresStore) Cancel(ctx context.Context, id, reason string) (Run, error) {
+	uid, err := uuid.Parse(id)
+	if err != nil {
+		return Run{}, ErrNotFound
+	}
+
+	const q = `
+    UPDATE runs` + cancelSet + `
+    WHERE id = $2 AND status IN ('queued', 'running')
+    RETURNING ` + runColumns
+	var r Run
+	err = s.pool.QueryRow(ctx, q, reason, uid).Scan(r.scan()...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		var current Status
+		err := s.pool.QueryRow(ctx, "SELECT status FROM runs WHERE id = $1", uid).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Run{}, ErrNotFound
+		}
+		if err != nil {
+			return Run{}, fmt.Errorf("run %s: read status: %w", uid, err)
+		}
+		return Run{}, fmt.Errorf("%w: run %s is already %s", ErrStatusConflict, uid, current)
+	}
+	if err != nil {
+		return Run{}, fmt.Errorf("cancel run %s: %w", id, err)
+	}
+	r.CreatedAt = r.CreatedAt.UTC()
+	if r.Checks, err = s.checks(ctx, uid); err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
+// Supersede cancels the older runs of by's pull request that haven't ended,
+// see Store.Supersede. One UPDATE, like Reap: each row is its own
+// compare-and-swap. The repo narrows it down through runs_repo_commit_idx.
+func (s *PostgresStore) Supersede(ctx context.Context, by Run) ([]Run, error) {
+	if by.PR == 0 {
+		return nil, nil
+	}
+	uid, err := uuid.Parse(by.ID)
+	if err != nil {
+		return nil, fmt.Errorf("%w %q: %w", ErrInvalidID, by.ID, err)
+	}
+
+	const q = `
+    UPDATE runs` + cancelSet + `
+    WHERE repo = $2 AND pr_number = $3 AND status IN ('queued', 'running')
+      AND (created_at, id) < ($4::timestamptz, $5::uuid)
+    RETURNING ` + runColumns
+	rows, err := s.pool.Query(ctx, q, SupersededBy(uid.String()), by.Repo, by.PR, by.CreatedAt, uid)
+	if err != nil {
+		return nil, fmt.Errorf("supersede runs: %w", err)
+	}
+	cancelled, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Run, error) {
+		var r Run
+		err := row.Scan(r.scan()...)
+		r.CreatedAt = r.CreatedAt.UTC()
+		return r, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("supersede runs: %w", err)
+	}
+	sortQueueOrder(cancelled)
+
+	// After the commit, as in Reap: the runs are cancelled whether or not
+	// their checks can be read, and the caller has Jobs to delete for them.
+	for i := range cancelled {
+		if cancelled[i].Checks, err = s.checks(ctx, uuid.MustParse(cancelled[i].ID)); err != nil {
+			return cancelled, err
+		}
+	}
+	return cancelled, nil
+}
+
 // insertRun inserts r and its checks in tx and sets r.ID and r.CreatedAt to
 // the stored values.
 func insertRun(ctx context.Context, tx pgx.Tx, id uuid.UUID, r *Run) error {
 	const qRun = `
-    INSERT INTO runs (id, repo, commit_sha, status, created_at)
-    VALUES ($1, $2, $3, $4, $5)
+    INSERT INTO runs (id, repo, commit_sha, status, created_at, pr_number)
+    VALUES ($1, $2, $3, $4, $5, NULLIF($6, 0))
     RETURNING id, created_at`
 	const qCheck = "INSERT INTO checks (run_id, name, status) VALUES ($1, $2, $3)"
 
-	err := tx.QueryRow(ctx, qRun, id, r.Repo, r.Commit, r.Status, r.CreatedAt).Scan(&r.ID, &r.CreatedAt)
+	err := tx.QueryRow(ctx, qRun, id, r.Repo, r.Commit, r.Status, r.CreatedAt, r.PR).Scan(&r.ID, &r.CreatedAt)
 	if err != nil {
 		return err
 	}
