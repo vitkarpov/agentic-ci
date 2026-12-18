@@ -288,13 +288,16 @@ func (s *MemoryStore) Supersede(_ context.Context, by Run) ([]Run, error) {
 		return nil, fmt.Errorf("%w %q: %w", ErrInvalidID, by.ID, err)
 	}
 	by.ID = uid.String()
+	// As stored, or by's own stored copy, cut to microseconds, would come
+	// before it.
+	by.CreatedAt = by.CreatedAt.Truncate(time.Microsecond)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var cancelled []Run
 	for _, r := range s.runs {
-		if r.Repo != by.Repo || r.PR != by.PR || r.Status.Terminal() || !queuedBefore(r, by) {
+		if r.ID == by.ID || r.Repo != by.Repo || r.PR != by.PR || r.Status.Terminal() || !queuedBefore(r, by) {
 			continue
 		}
 		cancelled = append(cancelled, s.cancelLocked(r, SupersededBy(by.ID)))

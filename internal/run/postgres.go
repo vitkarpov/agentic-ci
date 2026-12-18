@@ -546,7 +546,7 @@ func (s *PostgresStore) Supersede(ctx context.Context, by Run) ([]Run, error) {
 	const q = `
     UPDATE runs` + cancelSet + `
     WHERE repo = $2 AND pr_number = $3 AND status IN ('queued', 'running')
-      AND (created_at, id) < ($4::timestamptz, $5::uuid)
+      AND id <> $5 AND (created_at, id) < ($4::timestamptz, $5::uuid)
     RETURNING ` + runColumns
 	rows, err := s.pool.Query(ctx, q, SupersededBy(uid.String()), by.Repo, by.PR, by.CreatedAt, uid)
 	if err != nil {

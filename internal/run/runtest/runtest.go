@@ -1593,6 +1593,22 @@ func TestStore(t *testing.T, newStore func(t *testing.T) run.Store) {
 		assertStatus(t, s, noPR.ID, run.StatusQueued)
 	})
 
+	t.Run("a run doesn't supersede itself", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		// by as the caller made it, with nanoseconds: the stored copy is cut
+		// to microseconds and so a little older.
+		by := newRun(t)
+		by.PR = 7
+		by.CreatedAt = by.CreatedAt.Add(789 * time.Nanosecond)
+		mustCreateRun(t, s, by)
+
+		if got, err := s.Supersede(t.Context(), by); err != nil || len(got) != 0 {
+			t.Fatalf("Supersede() = %v, %v, want none", ids(got), err)
+		}
+		assertStatus(t, s, by.ID, run.StatusQueued)
+	})
+
 	t.Run("runs created in the same instant supersede by id", func(t *testing.T) {
 		t.Parallel()
 		s := newStore(t)

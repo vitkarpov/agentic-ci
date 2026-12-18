@@ -384,7 +384,8 @@ type Store interface {
 	// same Repo and PR that hasn't ended and comes before by in the queue's
 	// order (CreatedAt, then ID), with Reason SupersededBy(by.ID). It returns
 	// them as GetByID would after, oldest first; none if by.PR is 0, a run
-	// of no pull request.
+	// of no pull request. by itself is never one of them, whatever precision
+	// its CreatedAt is given in.
 	//
 	// Each run is cancelled as by Cancel. Only older runs are, so calling
 	// it again for the same by, or for an older one late, cancels nothing
